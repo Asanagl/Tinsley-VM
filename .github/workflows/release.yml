@@ -72,8 +72,60 @@ jobs:
       - name: Install UI dependencies
         run: pnpm --dir app/ui install --frozen-lockfile
 
-      - name: Build Tauri NSIS installer
-        run: node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis
+      - name: Build Tauri NSIS installer (with optional updater signatures)
+        shell: pwsh
+        env:
+          NTSCVM_UPDATER_PUBKEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Host "Tauri updater signing key detected; generating updater artifacts (.sig)."
+            node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":true}}'
+          } else {
+            Write-Host "TAURI_SIGNING_PRIVATE_KEY not configured; building standard unsigned NSIS installer."
+            node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis
+          }
+
+      - name: Sign Windows binaries via Azure Trusted Signing (if configured)
+        if: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT != '' && secrets.AZURE_CLIENT_ID != '' }}
+        uses: azure/trusted-signing-action@v0.5.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          files-folder: app/src-tauri/target/release/bundle/nsis
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign Windows binaries via PFX certificate (if configured)
+        if: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 != '' && secrets.AZURE_TRUSTED_SIGNING_ENDPOINT == '' }}
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          PFX_PWD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "ntscvm-codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $signtool) { throw "signtool.exe not found on Windows runner" }
+          $targets = @(
+            "target/release/ntscvm.exe",
+            "app/src-tauri/target/release/ntscvm-cage-tauri.exe",
+            "app/src-tauri/target/release/bundle/nsis/NtscVM-Cage_${{ steps.ver.outputs.ver }}_x64-setup.exe"
+          ) | Where-Object { Test-Path $_ }
+          foreach ($t in $targets) {
+            Write-Host "Signing $t"
+            & $signtool sign /f $pfxPath /p $env:PFX_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $t
+          }
+          Remove-Item $pfxPath -Force
 
       - name: Package Portable, MSIX (dev self-signed), and QEMU runtime
         shell: pwsh
@@ -82,10 +134,12 @@ jobs:
           cargo run -p xtask -- package-msix --version "${{ steps.ver.outputs.ver4 }}" --self-sign-dev
           cargo run -p xtask -- package-qemu-runtime
 
-      - name: Stage release assets and generate SHA256SUMS.txt
+      - name: Stage release assets, updater latest.json, and SHA256SUMS.txt
         shell: pwsh
         run: |
           $ver = "${{ steps.ver.outputs.ver }}"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $repo = "${{ github.repository }}"
           $stage = "dist-release"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
@@ -96,11 +150,35 @@ jobs:
           $manifest = Get-Item "images-manifest.json"
 
           $files = @($nsis, $portable, $msix, $qemu, $manifest)
+          $sigPath = "$($nsis.FullName).sig"
+          if (Test-Path $sigPath) {
+            $sigItem = Get-Item $sigPath
+            $files += $sigItem
+            $sigContent = (Get-Content $sigPath -Raw).Trim()
+            $latestObj = [ordered]@{
+              version = $ver
+              notes = "NtscVM-Cage $tag"
+              pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              platforms = [ordered]@{
+                "windows-x86_64" = [ordered]@{
+                  signature = $sigContent
+                  url = "https://github.com/$repo/releases/download/$tag/$($nsis.Name)"
+                }
+              }
+            }
+            $latestJson = $latestObj | ConvertTo-Json -Depth 5
+            [System.IO.File]::WriteAllText((Join-Path $stage "latest.json"), $latestJson, (New-Object System.Text.UTF8Encoding($false)))
+          }
+
           $lines = @()
           foreach ($f in $files) {
             Copy-Item $f.FullName (Join-Path $stage $f.Name) -Force
             $hash = (Get-FileHash (Join-Path $stage $f.Name) -Algorithm SHA256).Hash.ToLowerInvariant()
             $lines += "$hash  $($f.Name)"
+          }
+          if (Test-Path (Join-Path $stage "latest.json")) {
+            $latestHash = (Get-FileHash (Join-Path $stage "latest.json") -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "$latestHash  latest.json"
           }
           [System.IO.File]::WriteAllLines((Join-Path $stage "SHA256SUMS.txt"), $lines, (New-Object System.Text.UTF8Encoding($false)))
           Get-Content (Join-Path $stage "SHA256SUMS.txt")

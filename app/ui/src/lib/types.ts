@@ -114,6 +114,7 @@ export interface VmConfig {
   storage_dir: string;
   apt_mirror: string;
   host_proxy_port: number | null;
+  download_use_proxy?: boolean;
   port_forwards: PortForwardRule[];
   active_instance_id?: string;
   instances?: VmInstance[];
@@ -224,6 +225,71 @@ export interface AppSnapshot {
   health: HealthSnapshot | null;
   host?: HostMetrics | null;
   install_drive?: InstallDriveInfo | null;
+}
+
+export type RemediationActionKind =
+  | 'enable_whpx'
+  | 'migrate_storage'
+  | 'clear_download_cache'
+  | 'probe_mirrors'
+  | 'detect_host_proxy'
+  | 'open_install_dir'
+  | 'open_wizard'
+  | 'export_diagnostics'
+  | 'retry_deploy';
+
+export interface RemediationAction {
+  kind: RemediationActionKind;
+  label: string;
+  command?: string | null;
+  primary?: boolean;
+}
+
+export interface FailureDiagnosis {
+  code: string;
+  severity: 'warn' | 'error' | string;
+  title: string;
+  summary: string;
+  detail?: string | null;
+  actions: RemediationAction[];
+}
+
+export interface ProvisionLogChunk {
+  instance_id: string;
+  source: 'host' | 'guest' | 'serial' | string;
+  lines: string[];
+}
+
+export interface HostProxyDetection {
+  detected_port: number | null;
+  source?: string | null;
+  candidates_checked: number[];
+}
+
+export interface CacheCleanResult {
+  removed_files: number;
+  freed_bytes: number;
+}
+
+export interface UpdateCheckResult {
+  status: 'up_to_date' | 'available' | 'not_configured' | 'error';
+  current_version: string;
+  latest_version?: string | null;
+  notes?: string | null;
+  pub_date?: string | null;
+  releases_url: string;
+  error?: string | null;
+}
+
+export interface UpdateProgressEvent {
+  phase: 'downloading' | 'installing' | 'done';
+  downloaded_bytes: number;
+  total_bytes?: number | null;
+}
+
+export interface UpdateInstallResult {
+  installed_version: string;
+  restarting: boolean;
 }
 
 export type ThemeMode = 'light' | 'dark';

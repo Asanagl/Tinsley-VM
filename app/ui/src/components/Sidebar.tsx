@@ -124,7 +124,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
       () =>
         instances.map((inst) => ({
           id: inst.id,
-          label: `${inst.name} (${inst.distro})`,
+          label: inst.name,
         })),
       [instances]
     );

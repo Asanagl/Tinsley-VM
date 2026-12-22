@@ -160,10 +160,24 @@ export const NoVncCanvas = React.memo(
 
           {!rfbReady && (
             <div className="novnc-overlay">
-              <MonitorPlay size={40} style={{ color: 'var(--accent-blue)' }} />
-              <div style={{ fontSize: 13, fontWeight: 600 }}>
-                {connected ? wsUrl ?? 'ws://127.0.0.1:16080' : t('desktop.statusIdle')}
-              </div>
+              <MonitorPlay size={36} style={{ color: 'var(--accent-blue)' }} />
+              {connected && !isTauriRuntime() ? (
+                <>
+                  <div style={{ fontSize: 13.5, fontWeight: 600, color: '#f4f4f5' }}>
+                    {t('desktop.previewNoBackendTitle')}
+                  </div>
+                  <div style={{ fontSize: 12, maxWidth: 420, lineHeight: 1.6, color: '#a1a1aa' }}>
+                    {t('desktop.previewNoBackendDesc')}
+                  </div>
+                  <div className="font-mono-code" style={{ fontSize: 11, color: '#71717a' }}>
+                    {wsUrl ?? 'ws://127.0.0.1:16080'}
+                  </div>
+                </>
+              ) : (
+                <div style={{ fontSize: 13, fontWeight: 600 }}>
+                  {connected ? wsUrl ?? 'ws://127.0.0.1:16080' : t('desktop.statusIdle')}
+                </div>
+              )}
             </div>
           )}
         </div>

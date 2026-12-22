@@ -6,8 +6,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use chrono::DateTime;
+use ntscvm_core::diagnose::launch_elevated_whpx_enable;
 use ntscvm_core::doctor::inspect_install_drive;
-use ntscvm_core::downloader::{ImageManifest, find_images_manifest, probe_entry_mirrors};
+use ntscvm_core::downloader::{
+    ImageManifest, find_images_manifest, probe_entry_mirrors_with_proxy,
+};
 use ntscvm_core::manager::CreateInstanceRequest;
 use ntscvm_core::paths::{
     sanitize_download_filename, shell_open_folder, shell_open_url, validate_localhost_url,
@@ -17,14 +20,17 @@ use ntscvm_core::secrets::{
     discover_host_ssh_public_keys, is_valid_ssh_public_key, load_or_create_secrets,
 };
 use ntscvm_core::{
-    AgentTransport, AppSnapshot, AptMirrorRequest, CaptureStartRequest, DesktopMode, DistroId,
-    DoctorReport, ExecRequest, HostMetricsSampler, ImageTier, InstallDriveInfo, MirrorProbe,
-    PackageCatalogResponse, PackageInstallRequest, PackageInstallResponse, PortForwardRule,
-    Protocol, ProxyConfigRequest, ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance,
-    VmLifecycle, VmManager, VmState,
+    AgentTransport, AppSnapshot, AptMirrorRequest, CacheCleanResult, CaptureStartRequest,
+    DesktopMode, DistroId, DoctorReport, ExecRequest, FailureDiagnosis, HostMetricsSampler,
+    HostProxyDetection, ImageTier, InstallDriveInfo, MirrorProbe, PackageCatalogResponse,
+    PackageInstallRequest, PackageInstallResponse, PortForwardRule, Protocol, ProxyConfigRequest,
+    ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance, VmLifecycle, VmManager, VmState,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri_plugin_updater::UpdaterExt;
+
+const RELEASES_URL: &str = "https://github.com/Asanagl/NtscVM-Cage/releases";
 
 pub struct AppState {
     pub manager: Arc<VmManager>,
@@ -127,6 +133,52 @@ pub struct SshSettingsResult {
     pub host_keys: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckResult {
+    pub status: String,
+    pub current_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pub_date: Option<String>,
+    pub releases_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateProgressEvent {
+    pub phase: String,
+    pub downloaded_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateInstallResult {
+    pub installed_version: String,
+    pub restarting: bool,
+}
+
+fn updater_pubkey_configured(app: &AppHandle) -> bool {
+    if option_env!("NTSCVM_UPDATER_PUBKEY")
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return true;
+    }
+    app.config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
 fn normalize_guest_rel_path(path: &str) -> String {
     let trimmed = path.trim();
     if trimmed == "/home/ntsc" || trimmed == "/home/ntsc/" || trimmed.is_empty() {
@@ -212,9 +264,22 @@ async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, Str
 
 #[tauri::command]
 async fn cmd_probe_mirrors(
+    state: State<'_, AppState>,
     tier: ImageTier,
     distro: Option<DistroId>,
+    use_proxy: Option<bool>,
+    proxy_port: Option<u16>,
 ) -> Result<Vec<MirrorProbe>, String> {
+    let cfg = state.manager.load_config().map_err(err_str)?;
+    let want_proxy = use_proxy.unwrap_or(cfg.download_use_proxy);
+    let effective_proxy = if want_proxy {
+        proxy_port.or(cfg.host_proxy_port).filter(|&p| p > 0)
+    } else {
+        None
+    };
+    if want_proxy && effective_proxy.is_none() {
+        return Err("proxy download mode requires a valid port (1..=65535)".into());
+    }
     let manifest_path =
         find_images_manifest().ok_or_else(|| "images-manifest.json not found".to_string())?;
     let manifest = ImageManifest::load_from_file(&manifest_path).map_err(err_str)?;
@@ -226,7 +291,7 @@ async fn cmd_probe_mirrors(
         manifest.find_tier(tier)
     }
     .ok_or_else(|| format!("image entry for `{tier}` not found in images-manifest.json"))?;
-    Ok(probe_entry_mirrors(entry, Duration::from_secs(5)).await)
+    Ok(probe_entry_mirrors_with_proxy(entry, Duration::from_secs(5), effective_proxy).await)
 }
 
 #[tauri::command]
@@ -234,12 +299,14 @@ async fn cmd_download_image(
     app: AppHandle,
     state: State<'_, AppState>,
     tier: ImageTier,
+    use_proxy: Option<bool>,
+    proxy_port: Option<u16>,
 ) -> Result<Sha256Result, String> {
     let mut final_sha = String::new();
     let app_clone = app.clone();
     state
         .manager
-        .fetch_image(tier, None, |progress| {
+        .fetch_image_with_proxy(tier, None, use_proxy, proxy_port, |progress| {
             if let Some(ref sha) = progress.sha256 {
                 final_sha = sha.clone();
             }
@@ -828,6 +895,7 @@ async fn cmd_list_instances(state: State<'_, AppState>) -> Result<Vec<VmInstance
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn cmd_create_instance(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -836,11 +904,14 @@ async fn cmd_create_instance(
     toolkits: Vec<ToolkitId>,
     vcpus: u32,
     memory_mb: u32,
+    use_proxy: Option<bool>,
+    proxy_port: Option<u16>,
 ) -> Result<VmInstance, String> {
-    let app_clone = app.clone();
+    let app_progress = app.clone();
+    let app_logs = app.clone();
     state
         .manager
-        .create_and_provision_instance(
+        .create_and_provision_instance_with_logs(
             CreateInstanceRequest {
                 name,
                 distro,
@@ -848,13 +919,219 @@ async fn cmd_create_instance(
                 vcpus,
                 memory_mb,
                 manifest_path: None,
+                use_download_proxy: use_proxy,
+                download_proxy_port: proxy_port,
             },
             |progress| {
-                let _ = app_clone.emit("ntscvm://download-progress", &progress);
+                let _ = app_progress.emit("ntscvm://download-progress", &progress);
+            },
+            |chunk| {
+                let _ = app_logs.emit("ntscvm://provision-log", &chunk);
             },
         )
         .await
         .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_update_download_proxy(
+    state: State<'_, AppState>,
+    use_proxy: bool,
+    proxy_port: Option<u16>,
+) -> Result<VmConfig, String> {
+    if proxy_port == Some(0) {
+        return Err("download proxy port must be 1..=65535".into());
+    }
+    state
+        .manager
+        .mutate_config(|cfg| {
+            cfg.download_use_proxy = use_proxy;
+            if let Some(p) = proxy_port {
+                cfg.host_proxy_port = Some(p);
+            }
+            Ok(())
+        })
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_diagnose_failure(
+    state: State<'_, AppState>,
+    error_message: String,
+) -> Result<FailureDiagnosis, String> {
+    let mgr = Arc::clone(&state.manager);
+    tokio::task::spawn_blocking(move || mgr.diagnose_failure(&error_message))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_tail_serial_log(
+    state: State<'_, AppState>,
+    max_lines: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let mgr = Arc::clone(&state.manager);
+    let limit = max_lines.unwrap_or(160);
+    tokio::task::spawn_blocking(move || mgr.tail_instance_serial_log(limit))
+        .await
+        .map_err(err_str)?
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_clear_download_cache(state: State<'_, AppState>) -> Result<CacheCleanResult, String> {
+    let mgr = Arc::clone(&state.manager);
+    tokio::task::spawn_blocking(move || mgr.clear_download_cache())
+        .await
+        .map_err(err_str)?
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_detect_host_proxy(state: State<'_, AppState>) -> Result<HostProxyDetection, String> {
+    let mgr = Arc::clone(&state.manager);
+    tokio::task::spawn_blocking(move || mgr.detect_host_proxy())
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_enable_whpx() -> Result<String, String> {
+    tokio::task::spawn_blocking(launch_elevated_whpx_enable)
+        .await
+        .map_err(err_str)?
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_open_install_dir() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(err_str)?;
+    let dir = exe.parent().unwrap_or(exe.as_path()).to_path_buf();
+    let dir_str = dir.to_string_lossy().into_owned();
+    shell_open_folder(&dir_str).map_err(err_str)?;
+    Ok(dir_str)
+}
+
+#[tauri::command]
+async fn cmd_open_releases_page() -> Result<(), String> {
+    shell_open_url(RELEASES_URL).map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_check_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+    let current_version = app.package_info().version.to_string();
+    if !updater_pubkey_configured(&app) {
+        return Ok(UpdateCheckResult {
+            status: "not_configured".into(),
+            current_version,
+            latest_version: None,
+            notes: None,
+            pub_date: None,
+            releases_url: RELEASES_URL.into(),
+            error: None,
+        });
+    }
+
+    let updater = match app.updater() {
+        Ok(u) => u,
+        Err(err) => {
+            return Ok(UpdateCheckResult {
+                status: "error".into(),
+                current_version,
+                latest_version: None,
+                notes: None,
+                pub_date: None,
+                releases_url: RELEASES_URL.into(),
+                error: Some(err.to_string()),
+            });
+        }
+    };
+
+    match updater.check().await {
+        Ok(Some(update)) => Ok(UpdateCheckResult {
+            status: "available".into(),
+            current_version: update.current_version,
+            latest_version: Some(update.version),
+            notes: update.body,
+            pub_date: update.date.map(|d| d.to_string()),
+            releases_url: RELEASES_URL.into(),
+            error: None,
+        }),
+        Ok(None) => Ok(UpdateCheckResult {
+            status: "up_to_date".into(),
+            current_version,
+            latest_version: None,
+            notes: None,
+            pub_date: None,
+            releases_url: RELEASES_URL.into(),
+            error: None,
+        }),
+        Err(err) => Ok(UpdateCheckResult {
+            status: "error".into(),
+            current_version,
+            latest_version: None,
+            notes: None,
+            pub_date: None,
+            releases_url: RELEASES_URL.into(),
+            error: Some(err.to_string()),
+        }),
+    }
+}
+
+#[tauri::command]
+async fn cmd_install_update(app: AppHandle) -> Result<UpdateInstallResult, String> {
+    if !updater_pubkey_configured(&app) {
+        return Err(
+            "Signed updater public key is not configured for this build. Download releases from GitHub Releases."
+                .into(),
+        );
+    }
+    let updater = app.updater().map_err(err_str)?;
+    let Some(update) = updater.check().await.map_err(err_str)? else {
+        return Err("Application is already up to date.".into());
+    };
+    let target_version = update.version.clone();
+    let app_dl = app.clone();
+    let app_done = app.clone();
+    let mut downloaded: u64 = 0;
+
+    update
+        .download_and_install(
+            move |chunk_len, content_len| {
+                downloaded = downloaded.saturating_add(chunk_len as u64);
+                let _ = app_dl.emit(
+                    "ntscvm://update-progress",
+                    &UpdateProgressEvent {
+                        phase: "downloading".into(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: content_len,
+                    },
+                );
+            },
+            move || {
+                let _ = app_done.emit(
+                    "ntscvm://update-progress",
+                    &UpdateProgressEvent {
+                        phase: "installing".into(),
+                        downloaded_bytes: 0,
+                        total_bytes: None,
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(err_str)?;
+
+    let restart_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        restart_handle.restart();
+    });
+
+    Ok(UpdateInstallResult {
+        installed_version: target_version,
+        restarting: true,
+    })
 }
 
 #[tauri::command]
@@ -1085,7 +1362,16 @@ pub fn run() {
         .acquire_instance_lock()
         .expect("another NtscVM-Cage instance is already running for this data directory");
 
+    let mut updater_plugin = tauri_plugin_updater::Builder::new();
+    if let Some(pubkey) = option_env!("NTSCVM_UPDATER_PUBKEY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        updater_plugin = updater_plugin.pubkey(pubkey);
+    }
+
     let app = tauri::Builder::default()
+        .plugin(updater_plugin.build())
         .manage(AppState {
             manager,
             host_sampler: Arc::new(Mutex::new(HostMetricsSampler::new())),
@@ -1124,6 +1410,16 @@ pub fn run() {
             cmd_export_diagnostics,
             cmd_list_instances,
             cmd_create_instance,
+            cmd_update_download_proxy,
+            cmd_diagnose_failure,
+            cmd_tail_serial_log,
+            cmd_clear_download_cache,
+            cmd_detect_host_proxy,
+            cmd_enable_whpx,
+            cmd_open_install_dir,
+            cmd_open_releases_page,
+            cmd_check_update,
+            cmd_install_update,
             cmd_switch_instance,
             cmd_delete_instance,
             cmd_list_host_ssh_keys,

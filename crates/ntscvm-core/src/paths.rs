@@ -216,6 +216,10 @@ impl AppPaths {
         self.logs_dir().join("events.jsonl")
     }
 
+    pub fn last_provision_log_file(&self) -> PathBuf {
+        self.logs_dir().join("last-provision-failure.log")
+    }
+
     /// Create all required data and storage subdirectories.
     pub fn ensure_dirs(&self) -> io::Result<()> {
         for dir in [
@@ -265,9 +269,23 @@ impl AppPaths {
         }
 
         let qemu_bin = qemu_binary_name();
-        candidates
+        if let Some(found) = candidates
             .into_iter()
             .find(|dir| dir.join(qemu_bin).is_file())
+        {
+            return Some(found);
+        }
+
+        #[cfg(not(windows))]
+        if let Some(path_var) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_var) {
+                if dir.join(qemu_bin).is_file() {
+                    return Some(dir);
+                }
+            }
+        }
+
+        None
     }
 
     pub fn qemu_system_binary(&self) -> Option<PathBuf> {

@@ -1,13 +1,16 @@
 import type {
   AppSnapshot,
+  CacheCleanResult,
   DesktopCredentials,
   DesktopMode,
   DistroId,
   DoctorReport,
   DownloadProgress,
+  FailureDiagnosis,
   FileEntry,
   HealthSnapshot,
   HostMetrics,
+  HostProxyDetection,
   ImageTier,
   InstallDriveInfo,
   MirrorProbe,
@@ -15,9 +18,13 @@ import type {
   PackageInstallResponse,
   PortForwardRule,
   Protocol,
+  ProvisionLogChunk,
   RuntimeState,
   SshSettingsResult,
   ToolkitId,
+  UpdateCheckResult,
+  UpdateInstallResult,
+  UpdateProgressEvent,
   VmConfig,
   VmInstance,
 } from './types';
@@ -65,6 +72,7 @@ let mockConfig: VmConfig = {
   storage_dir: 'C:\\Users\\Student\\.ntscvm-cage',
   apt_mirror: 'https://mirrors.ustc.edu.cn/debian',
   host_proxy_port: null,
+  download_use_proxy: false,
   active_instance_id: 'default',
   instances: [{ ...DEFAULT_INSTANCE }],
   import_host_ssh_keys: true,
@@ -122,6 +130,120 @@ let mockHostSshKeys: string[] = [
 ];
 
 let mockInstalledToolkits = new Set<string>(['net_core', 'packet_sec']);
+let mockTempCacheCount = 2;
+let mockTempCacheBytes = 48_234_496;
+let mockUpdateCheckOverride: Partial<UpdateCheckResult> | null = null;
+let mockSerialLogLines: string[] = [
+  '[    0.000000] Linux version 6.12.12-cloud-amd64 (ntscvm-cage)',
+  '[    0.412890] virtio_net virtio1 eth0: renamed from ens3',
+  '[    1.184210] cloud-init[418]: NoCloud datasource ready via SMBIOS',
+  '[    2.049302] systemd[1]: Started ntscvm-agent.service - NtscVM Guest Control Plane.',
+  '[    2.115880] ntscvm-agent[524]: listening on 0.0.0.0:7700 (auth=bearer)',
+];
+
+function buildMockDiagnosis(errorMessage: string): FailureDiagnosis {
+  const lower = errorMessage.toLowerCase();
+  if (lower.includes('whpx') || lower.includes('hypervisor')) {
+    return {
+      code: 'whpx_disabled',
+      severity: 'warn',
+      title: 'WHPX 硬件虚拟化未开启',
+      summary: '当前未检测到 Windows Hypervisor Platform，启用后可获得接近原生的启动与运行速度。',
+      detail: errorMessage,
+      actions: [
+        { kind: 'enable_whpx', label: '管理员一键开启 WHPX', command: DISM_WHPX_CMD, primary: true },
+        { kind: 'export_diagnostics', label: '导出诊断包', primary: false },
+      ],
+    };
+  }
+  if (lower.includes('disk') || lower.includes('space') || lower.includes('enospc') || lower.includes('112')) {
+    return {
+      code: 'disk_space_low',
+      severity: 'error',
+      title: '目标磁盘空间不足',
+      summary: '镜像下载或虚拟机磁盘写入空间不足，建议先清理残留缓存或将存储目录迁移至更大分区。',
+      detail: errorMessage,
+      actions: [
+        { kind: 'clear_download_cache', label: '清理下载缓存', primary: true },
+        { kind: 'migrate_storage', label: '迁移存储目录', primary: false },
+        { kind: 'export_diagnostics', label: '导出诊断包', primary: false },
+      ],
+    };
+  }
+  if (lower.includes('4551') || lower.includes('smart app control') || lower.includes('qemu')) {
+    return {
+      code: 'qemu_blocked',
+      severity: 'error',
+      title: 'QEMU 运行时被拦截或缺失',
+      summary: 'Windows 安全策略、智能应用控制 (SAC) 或杀毒软件阻止了 QEMU 执行，请打开程序目录检查。',
+      detail: errorMessage,
+      actions: [
+        { kind: 'open_install_dir', label: '打开程序目录', primary: true },
+        { kind: 'export_diagnostics', label: '导出诊断包', primary: false },
+        { kind: 'retry_deploy', label: '重试', primary: false },
+      ],
+    };
+  }
+  if (
+    lower.includes('unprovisioned') ||
+    lower.includes('raw cloud image') ||
+    lower.includes('尚未完成实例装机') ||
+    lower.includes('ntscvm-agent did not become ready')
+  ) {
+    return {
+      code: 'unprovisioned_image',
+      severity: 'error',
+      title: '实例尚未完成初始化或 Agent 未就绪',
+      summary: '当前磁盘尚未完成自动装机或 Guest Agent 启动超时，请前往部署向导创建并完成自动装机。',
+      detail: errorMessage,
+      actions: [
+        { kind: 'open_wizard', label: '前往部署向导', primary: true },
+        { kind: 'export_diagnostics', label: '导出诊断包', primary: false },
+      ],
+    };
+  }
+  if (lower.includes('nocloud') || lower.includes('provision') || lower.includes('cloud-init')) {
+    return {
+      code: 'provision_timeout',
+      severity: 'error',
+      title: '自动装机阶段超时或中断',
+      summary: '虚拟机首次启动时未能完成软件源访问或初始化脚本，请检查宿主机代理与镜像源后重试。',
+      detail: `${errorMessage}\n${mockSerialLogLines.slice(-4).join('\n')}`,
+      actions: [
+        { kind: 'detect_host_proxy', label: '探测并同步代理', primary: true },
+        { kind: 'probe_mirrors', label: '重新测速镜像源', primary: false },
+        { kind: 'export_diagnostics', label: '导出诊断包', primary: false },
+        { kind: 'retry_deploy', label: '重新部署', primary: false },
+      ],
+    };
+  }
+  if (lower.includes('timeout') || lower.includes('mirror') || lower.includes('checksum') || lower.includes('download')) {
+    return {
+      code: 'mirror_timeout',
+      severity: 'error',
+      title: '镜像源连接超时或校验失败',
+      summary: '无法稳定访问镜像源或下载分片已损坏，可自动探测宿主机代理、清理半成品缓存并重新测速镜像源。',
+      detail: errorMessage,
+      actions: [
+        { kind: 'detect_host_proxy', label: '探测并同步代理', primary: true },
+        { kind: 'probe_mirrors', label: '重新测速镜像源', primary: false },
+        { kind: 'clear_download_cache', label: '清理下载缓存', primary: false },
+        { kind: 'retry_deploy', label: '重试', primary: false },
+      ],
+    };
+  }
+  return {
+    code: 'unknown_error',
+    severity: 'error',
+    title: '操作未完成',
+    summary: '请展开详细信息查看原因，或导出脱敏诊断包以便定位问题。',
+    detail: errorMessage,
+    actions: [
+      { kind: 'export_diagnostics', label: '导出诊断包', primary: true },
+      { kind: 'retry_deploy', label: '重试', primary: false },
+    ],
+  };
+}
 
 const MOCK_HOST_CORES = 16;
 const MOCK_HOST_RAM_MB = 32_768;
@@ -203,10 +325,22 @@ export function resetMockState(
     health: Partial<HealthSnapshot>;
     host: Partial<HostMetrics> | null;
     install_drive: Partial<InstallDriveInfo>;
+    updateCheck: Partial<UpdateCheckResult> | null;
+    serialLog: string[];
   }>
 ) {
   mockFilesMap = structuredClone(INITIAL_MOCK_FILES);
   mockHostOverride = overrides?.host ?? null;
+  mockUpdateCheckOverride = overrides?.updateCheck ?? null;
+  mockTempCacheCount = 2;
+  mockTempCacheBytes = 48_234_496;
+  mockSerialLogLines = overrides?.serialLog ?? [
+    '[    0.000000] Linux version 6.12.12-cloud-amd64 (ntscvm-cage)',
+    '[    0.412890] virtio_net virtio1 eth0: renamed from ens3',
+    '[    1.184210] cloud-init[418]: NoCloud datasource ready via SMBIOS',
+    '[    2.049302] systemd[1]: Started ntscvm-agent.service - NtscVM Guest Control Plane.',
+    '[    2.115880] ntscvm-agent[524]: listening on 0.0.0.0:7700 (auth=bearer)',
+  ];
   mockInstalledToolkits = new Set(['net_core', 'packet_sec']);
   if (overrides?.config?.tier === 'desktop') {
     mockInstalledToolkits.add('desktop');
@@ -227,6 +361,7 @@ export function resetMockState(
     storage_dir: 'C:\\Users\\Student\\.ntscvm-cage',
     apt_mirror: 'https://mirrors.ustc.edu.cn/debian',
     host_proxy_port: null,
+    download_use_proxy: false,
     active_instance_id: 'default',
     instances: [
       {
@@ -369,9 +504,19 @@ export const ipc = {
     };
   },
 
-  async probeMirrors(tier: ImageTier, distro?: DistroId): Promise<MirrorProbe[]> {
+  async probeMirrors(
+    tier: ImageTier,
+    distro?: DistroId,
+    useProxy?: boolean,
+    proxyPort?: number | null
+  ): Promise<MirrorProbe[]> {
     if (isTauriRuntime()) {
-      return tauriInvoke<MirrorProbe[]>('cmd_probe_mirrors', { tier, distro });
+      return tauriInvoke<MirrorProbe[]>('cmd_probe_mirrors', {
+        tier,
+        distro,
+        useProxy,
+        proxyPort: proxyPort ?? null,
+      });
     }
     const target = distro ?? 'debian13';
     return [
@@ -387,15 +532,26 @@ export const ipc = {
     toolkits: ToolkitId[],
     vcpus: number,
     memoryMb: number,
-    onProgress?: (p: DownloadProgress) => void
+    onProgress?: (p: DownloadProgress) => void,
+    onLog?: (chunk: ProvisionLogChunk) => void,
+    useProxy?: boolean,
+    proxyPort?: number | null
   ): Promise<VmInstance> {
     if (isTauriRuntime()) {
-      let unlisten: (() => void) | undefined;
-      if (onProgress) {
+      let unlistenProgress: (() => void) | undefined;
+      let unlistenLogs: (() => void) | undefined;
+      if (onProgress || onLog) {
         const { listen } = await import('@tauri-apps/api/event');
-        unlisten = await listen<DownloadProgress>('ntscvm://download-progress', (evt) => {
-          onProgress(evt.payload);
-        });
+        if (onProgress) {
+          unlistenProgress = await listen<DownloadProgress>('ntscvm://download-progress', (evt) => {
+            onProgress(evt.payload);
+          });
+        }
+        if (onLog) {
+          unlistenLogs = await listen<ProvisionLogChunk>('ntscvm://provision-log', (evt) => {
+            onLog(evt.payload);
+          });
+        }
       }
       try {
         return await tauriInvoke<VmInstance>('cmd_create_instance', {
@@ -404,14 +560,30 @@ export const ipc = {
           toolkits,
           vcpus,
           memoryMb,
+          useProxy,
+          proxyPort: proxyPort ?? null,
         });
       } finally {
-        unlisten?.();
+        unlistenProgress?.();
+        unlistenLogs?.();
       }
     }
 
+    if (useProxy !== undefined) {
+      mockConfig.download_use_proxy = useProxy;
+    }
+    if (useProxy && proxyPort) {
+      mockConfig.host_proxy_port = proxyPort;
+    }
     const tier: ImageTier = toolkits.includes('desktop') ? 'desktop' : 'base';
+    const tempId = `${distro}-${Date.now()}`;
     const total = 480_000_000;
+    const netDesc = useProxy && proxyPort ? `proxy http://127.0.0.1:${proxyPort}` : 'direct (no proxy)';
+    onLog?.({
+      instance_id: tempId,
+      source: 'host',
+      lines: [`Starting image fetch for ${distro} (${name.trim() || distro}) via ${netDesc}`],
+    });
     for (const frac of [0.35, 0.75, 1.0]) {
       onProgress?.({
         tier,
@@ -424,6 +596,22 @@ export const ipc = {
       });
       await new Promise((r) => setTimeout(r, 80));
     }
+    onLog?.({
+      instance_id: tempId,
+      source: 'host',
+      lines: [
+        `Verified cloud image SHA-256 checksum (USTC)`,
+        `QEMU NoCloud boot started (accel=whpx, vcpus=${vcpus}, mem=${memoryMb}MB)`,
+      ],
+    });
+    onLog?.({
+      instance_id: tempId,
+      source: 'serial',
+      lines: [
+        '[    0.000000] Booting Linux x86_64 kernel via WHPX',
+        '[    1.042180] cloud-init[412]: Fetching NoCloud seed from http://10.0.2.2',
+      ],
+    });
     onProgress?.({
       tier,
       distro,
@@ -436,10 +624,17 @@ export const ipc = {
       step_total: 6,
       stage_message: 'Installing ntscvm-agent & selected toolkits',
     });
+    onLog?.({
+      instance_id: tempId,
+      source: 'guest',
+      lines: [
+        `[step 3/6] packages: Installing ntscvm-agent & toolkits (${toolkits.join(', ') || 'base'})`,
+      ],
+    });
     await new Promise((r) => setTimeout(r, 90));
 
     const inst: VmInstance = {
-      id: `${distro}-${Date.now()}`,
+      id: tempId,
       name: name.trim() || distro,
       distro,
       tier,
@@ -463,6 +658,16 @@ export const ipc = {
       state: 'Stopped',
     };
     mockInstalledToolkits = new Set(toolkits);
+    onLog?.({
+      instance_id: inst.id,
+      source: 'guest',
+      lines: ['[step 6/6] done: Guest provisioning completed cleanly'],
+    });
+    onLog?.({
+      instance_id: inst.id,
+      source: 'host',
+      lines: [`Instance \`${inst.id}\` provisioned and ready`],
+    });
     onProgress?.({
       tier,
       distro,
@@ -837,6 +1042,21 @@ export const ipc = {
     return { proxy_url: port ? `http://10.0.2.2:${port}` : null };
   },
 
+  async updateDownloadProxy(useProxy: boolean, proxyPort?: number | null): Promise<VmConfig> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<VmConfig>('cmd_update_download_proxy', {
+        useProxy,
+        proxyPort: proxyPort ?? null,
+      });
+    }
+    mockConfig = {
+      ...mockConfig,
+      download_use_proxy: useProxy,
+      host_proxy_port: proxyPort !== undefined ? proxyPort : mockConfig.host_proxy_port,
+    };
+    return { ...mockConfig };
+  },
+
   async exportDiagnostics(): Promise<{ zip_path: string }> {
     if (isTauriRuntime()) {
       return tauriInvoke('cmd_export_diagnostics');
@@ -957,6 +1177,112 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke<void>('cmd_open_folder', { path });
     }
+  },
+
+  async diagnoseFailure(errorMessage: string): Promise<FailureDiagnosis> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<FailureDiagnosis>('cmd_diagnose_failure', { errorMessage });
+    }
+    return buildMockDiagnosis(errorMessage);
+  },
+
+  async tailSerialLog(maxLines = 160): Promise<string[]> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string[]>('cmd_tail_serial_log', { maxLines });
+    }
+    return mockSerialLogLines.slice(-maxLines);
+  },
+
+  async clearDownloadCache(): Promise<CacheCleanResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<CacheCleanResult>('cmd_clear_download_cache');
+    }
+    const res = { removed_files: mockTempCacheCount, freed_bytes: mockTempCacheBytes };
+    mockTempCacheCount = 0;
+    mockTempCacheBytes = 0;
+    return res;
+  },
+
+  async detectHostProxy(): Promise<HostProxyDetection> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<HostProxyDetection>('cmd_detect_host_proxy');
+    }
+    return {
+      detected_port: 7897,
+      source: 'windows_system_proxy',
+      candidates_checked: [7897, 7890, 10808, 10809, 2080, 1080, 8080, 8118],
+    };
+  },
+
+  async enableWhpx(): Promise<string> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string>('cmd_enable_whpx');
+    }
+    return DISM_WHPX_CMD;
+  },
+
+  async openInstallDir(): Promise<string> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string>('cmd_open_install_dir');
+    }
+    return 'C:\\Users\\Student\\AppData\\Local\\Programs\\NtscVM-Cage';
+  },
+
+  async openReleasesPage(): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<void>('cmd_open_releases_page');
+    }
+    window.open('https://github.com/Asanagl/NtscVM-Cage/releases', '_blank', 'noopener');
+  },
+
+  async checkForUpdate(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<UpdateCheckResult>('cmd_check_update');
+    }
+    const base: UpdateCheckResult = {
+      status: 'up_to_date',
+      current_version: '0.2.0',
+      latest_version: null,
+      notes: null,
+      pub_date: null,
+      releases_url: 'https://github.com/Asanagl/NtscVM-Cage/releases',
+      error: null,
+    };
+    return mockUpdateCheckOverride ? { ...base, ...mockUpdateCheckOverride } : base;
+  },
+
+  async installUpdate(
+    onProgress?: (p: UpdateProgressEvent) => void
+  ): Promise<UpdateInstallResult> {
+    if (isTauriRuntime()) {
+      let unlisten: (() => void) | undefined;
+      if (onProgress) {
+        const { listen } = await import('@tauri-apps/api/event');
+        unlisten = await listen<UpdateProgressEvent>('ntscvm://update-progress', (evt) => {
+          onProgress(evt.payload);
+        });
+      }
+      try {
+        return await tauriInvoke<UpdateInstallResult>('cmd_install_update');
+      } finally {
+        unlisten?.();
+      }
+    }
+    const total = 18_400_000;
+    for (const frac of [0.3, 0.7, 1.0]) {
+      onProgress?.({
+        phase: 'downloading',
+        downloaded_bytes: Math.round(total * frac),
+        total_bytes: total,
+      });
+      await new Promise((r) => setTimeout(r, 70));
+    }
+    onProgress?.({ phase: 'installing', downloaded_bytes: total, total_bytes: total });
+    await new Promise((r) => setTimeout(r, 60));
+    return {
+      installed_version: mockUpdateCheckOverride?.latest_version ?? '0.2.1',
+      restarting: true,
+    };
   },
 
   getPtyWsUrl(runtime: RuntimeState): string | null {

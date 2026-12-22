@@ -2,8 +2,7 @@
 Description=NtscVM-Cage Guest Agent
 Documentation=https://github.com/Asanagl/NtscVM-Cage
 ConditionPathExists=/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw
-After=network-online.target local-fs.target systemd-modules-load.service
-Wants=network-online.target
+After=network.target local-fs.target systemd-modules-load.service
 
 [Service]
 Type=simple

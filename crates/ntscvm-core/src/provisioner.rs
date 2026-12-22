@@ -72,6 +72,10 @@ pub const EMBEDDED_AGENT_FILES: &[(&str, &str)] = &[
 pub const EMBEDDED_AGENT_SERVICE: &str =
     include_str!("../../../guest/agent/systemd/ntscvm-agent.service");
 
+/// Revision stamped into `/var/lib/ntscvm/agent-rev` so already-provisioned VMs
+/// can seamlessly hot-sync updated embedded agent files on boot without re-provisioning.
+pub const EMBEDDED_AGENT_REV: &str = "0.2.0-r2";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvisionProgressEvent {
     pub step: u8,
@@ -181,12 +185,19 @@ pub fn resolve_toolkit_packages(distro: DistroId, toolkits: &[ToolkitId]) -> Vec
             (ToolkitId::Desktop, false) => {
                 let ff = distro.firefox_bin();
                 vec![
-                    "xfce4",
+                    "xfce4-session",
+                    "xfwm4",
+                    "xfdesktop4",
+                    "xfce4-panel",
+                    "xfce4-settings",
+                    "thunar",
                     "xfce4-terminal",
+                    "adwaita-icon-theme",
                     "dbus-x11",
                     "x11-xserver-utils",
                     "tigervnc-standalone-server",
                     "tigervnc-common",
+                    "tigervnc-tools",
                     "novnc",
                     "websockify",
                     "xrdp",
@@ -194,47 +205,35 @@ pub fn resolve_toolkit_packages(distro: DistroId, toolkits: &[ToolkitId]) -> Vec
                     "wireshark",
                     "wireshark-common",
                     ff,
-                    "fonts-noto-cjk",
-                    "fcitx5",
-                    "fcitx5-chinese-addons",
+                    "fonts-wqy-microhei",
                 ]
             }
             (ToolkitId::Desktop, true) => {
-                if distro == DistroId::CentosStream9 {
-                    vec![
-                        "xfce4-session",
-                        "xfwm4",
-                        "xfdesktop",
-                        "xfce4-panel",
-                        "xfce4-settings",
-                        "Thunar",
-                        "xfce4-terminal",
-                        "dbus-x11",
-                        "tigervnc-server",
-                        "novnc",
-                        "python3-websockify",
-                        "xrdp",
-                        "xorgxrdp",
-                        "xorg-x11-server-Xorg",
-                        "wireshark",
-                        "firefox",
-                        "google-noto-sans-cjk-ttc-fonts",
-                    ]
+                let cjk_font = if distro == DistroId::CentosStream9 {
+                    "google-noto-sans-cjk-ttc-fonts"
                 } else {
-                    vec![
-                        "@xfce-desktop-environment",
-                        "xfce4-terminal",
-                        "dbus-x11",
-                        "tigervnc-server",
-                        "novnc",
-                        "python3-websockify",
-                        "xrdp",
-                        "xorgxrdp",
-                        "wireshark",
-                        "firefox",
-                        "google-noto-sans-cjk-vf-fonts",
-                    ]
+                    "google-noto-sans-cjk-vf-fonts"
+                };
+                let mut v = vec![
+                    "xfce4-session",
+                    "xfwm4",
+                    "xfdesktop",
+                    "xfce4-panel",
+                    "xfce4-settings",
+                    "Thunar",
+                    "xfce4-terminal",
+                    "dbus-x11",
+                    "tigervnc-server",
+                    "novnc",
+                    "python3-websockify",
+                    "xrdp",
+                    "xorgxrdp",
+                ];
+                if distro == DistroId::CentosStream9 {
+                    v.push("xorg-x11-server-Xorg");
                 }
+                v.extend(["wireshark", "firefox", cjk_font]);
+                v
             }
         };
 
@@ -357,6 +356,9 @@ write_files:
       #!/bin/sh
       unset SESSION_MANAGER
       unset DBUS_SESSION_BUS_ADDRESS
+      if command -v dbus-launch >/dev/null 2>&1; then
+        exec dbus-launch --exit-with-session startxfce4
+      fi
       exec startxfce4
 
   - path: /etc/skel/.xsession
@@ -415,9 +417,19 @@ pub fn render_provision_script(spec: &NoCloudSeedSpec, seed_port: u16, seed_toke
         format!("http://{SLIRP_HOST_GATEWAY_IP}:{seed_port}/{token_seg}")
     };
     let distro = spec.distro;
-    let packages = resolve_toolkit_packages(distro, &spec.toolkits);
-    let pkgs_space = packages.join(" ");
+    let non_desktop_kits: Vec<ToolkitId> = spec
+        .toolkits
+        .iter()
+        .copied()
+        .filter(|k| *k != ToolkitId::Desktop)
+        .collect();
+    let core_pkgs_space = resolve_toolkit_packages(distro, &non_desktop_kits).join(" ");
     let has_desktop = spec.toolkits.contains(&ToolkitId::Desktop);
+    let desktop_pkgs_space = if has_desktop {
+        resolve_toolkit_packages(distro, &[ToolkitId::Desktop]).join(" ")
+    } else {
+        String::new()
+    };
     let has_wireshark_perms = has_desktop || spec.toolkits.contains(&ToolkitId::PacketSec);
     let proxy_block = if let Some(port) = spec.host_proxy_port {
         format!(
@@ -435,15 +447,8 @@ export NO_PROXY="localhost,127.0.0.1,{SLIRP_HOST_GATEWAY_IP}"
 
     let mirror_setup = match distro {
         DistroId::Debian13 => {
-            r#"BEST_MIRROR="https://deb.debian.org/debian"
-BEST_TIME="999"
-for M in "https://mirrors.ustc.edu.cn/debian" "https://mirrors.aliyun.com/debian" "https://deb.debian.org/debian"; do
-  T=$(curl -fsS -o /dev/null -w '%{time_total}' --max-time 3 "${M}/dists/trixie/Release" 2>/dev/null || true)
-  if [ -n "$T" ]; then
-    IS_BETTER=$(awk -v t="$T" -v b="$BEST_TIME" 'BEGIN { print (t < b) ? 1 : 0 }')
-    if [ "$IS_BETTER" = "1" ]; then BEST_TIME="$T"; BEST_MIRROR="$M"; fi
-  fi
-done
+            r#"BEST_MIRROR=$(probe_fastest_mirror "https://mirrors.ustc.edu.cn/debian" "/dists/trixie/main/binary-amd64/Packages.xz" \
+  "https://mirrors.ustc.edu.cn/debian" "https://mirrors.tuna.tsinghua.edu.cn/debian" "https://mirrors.cloud.tencent.com/debian" "https://mirrors.aliyun.com/debian" "https://deb.debian.org/debian")
 if echo "$BEST_MIRROR" | grep -q "deb.debian.org"; then SEC_MIRROR="https://deb.debian.org/debian-security"; else SEC_MIRROR="${BEST_MIRROR}-security"; fi
 cat <<EOF > /etc/apt/sources.list.d/debian.sources
 Types: deb
@@ -462,15 +467,8 @@ rm -f /etc/apt/sources.list
 "#
         }
         DistroId::Ubuntu2404 => {
-            r#"BEST_MIRROR="http://archive.ubuntu.com/ubuntu"
-BEST_TIME="999"
-for M in "https://mirrors.tuna.tsinghua.edu.cn/ubuntu" "https://mirrors.ustc.edu.cn/ubuntu" "https://mirrors.aliyun.com/ubuntu" "http://archive.ubuntu.com/ubuntu"; do
-  T=$(curl -fsS -o /dev/null -w '%{time_total}' --max-time 3 "${M}/dists/noble/Release" 2>/dev/null || true)
-  if [ -n "$T" ]; then
-    IS_BETTER=$(awk -v t="$T" -v b="$BEST_TIME" 'BEGIN { print (t < b) ? 1 : 0 }')
-    if [ "$IS_BETTER" = "1" ]; then BEST_TIME="$T"; BEST_MIRROR="$M"; fi
-  fi
-done
+            r#"BEST_MIRROR=$(probe_fastest_mirror "https://mirrors.ustc.edu.cn/ubuntu" "/dists/noble/main/binary-amd64/Packages.xz" \
+  "https://mirrors.ustc.edu.cn/ubuntu" "https://mirrors.tuna.tsinghua.edu.cn/ubuntu" "https://mirrors.cloud.tencent.com/ubuntu" "https://mirrors.aliyun.com/ubuntu" "http://archive.ubuntu.com/ubuntu")
 cat <<EOF > /etc/apt/sources.list.d/ubuntu.sources
 Types: deb
 URIs: ${BEST_MIRROR}
@@ -488,15 +486,8 @@ rm -f /etc/apt/sources.list
 "#
         }
         DistroId::Kali => {
-            r#"BEST_MIRROR="http://http.kali.org/kali"
-BEST_TIME="999"
-for M in "https://mirrors.ustc.edu.cn/kali" "https://mirrors.tuna.tsinghua.edu.cn/kali" "https://mirrors.aliyun.com/kali" "http://http.kali.org/kali"; do
-  T=$(curl -fsS -o /dev/null -w '%{time_total}' --max-time 3 "${M}/dists/kali-rolling/Release" 2>/dev/null || true)
-  if [ -n "$T" ]; then
-    IS_BETTER=$(awk -v t="$T" -v b="$BEST_TIME" 'BEGIN { print (t < b) ? 1 : 0 }')
-    if [ "$IS_BETTER" = "1" ]; then BEST_TIME="$T"; BEST_MIRROR="$M"; fi
-  fi
-done
+            r#"BEST_MIRROR=$(probe_fastest_mirror "https://mirrors.ustc.edu.cn/kali" "/dists/kali-rolling/main/binary-amd64/Packages.gz" \
+  "https://mirrors.ustc.edu.cn/kali" "https://mirrors.tuna.tsinghua.edu.cn/kali" "https://mirrors.aliyun.com/kali" "http://http.kali.org/kali")
 if [ -f /usr/share/keyrings/kali-archive-keyring.gpg ]; then
   cat <<EOF > /etc/apt/sources.list.d/kali.sources
 Types: deb
@@ -513,15 +504,8 @@ fi
 "#
         }
         DistroId::CentosStream9 => {
-            r##"BEST_MIRROR="https://mirror.stream.centos.org"
-BEST_TIME="999"
-for M in "https://mirrors.ustc.edu.cn/centos-stream" "https://mirrors.tuna.tsinghua.edu.cn/centos-stream" "https://mirrors.aliyun.com/centos-stream" "https://mirror.stream.centos.org"; do
-  T=$(curl -fsS -o /dev/null -w '%{time_total}' --max-time 3 "${M}/9-stream/BaseOS/x86_64/os/repodata/repomd.xml" 2>/dev/null || true)
-  if [ -n "$T" ]; then
-    IS_BETTER=$(awk -v t="$T" -v b="$BEST_TIME" 'BEGIN { print (t < b) ? 1 : 0 }')
-    if [ "$IS_BETTER" = "1" ]; then BEST_TIME="$T"; BEST_MIRROR="$M"; fi
-  fi
-done
+            r##"BEST_MIRROR=$(probe_fastest_mirror "https://mirrors.ustc.edu.cn/centos-stream" "/9-stream/BaseOS/x86_64/os/images/pxeboot/vmlinuz" \
+  "https://mirrors.ustc.edu.cn/centos-stream" "https://mirrors.tuna.tsinghua.edu.cn/centos-stream" "https://mirrors.aliyun.com/centos-stream" "https://mirror.stream.centos.org")
 if [ "$BEST_MIRROR" != "https://mirror.stream.centos.org" ]; then
   python3 - "$BEST_MIRROR" <<'PY'
 import glob, re, sys
@@ -579,15 +563,8 @@ dnf install -y epel-release || true
 "##
         }
         DistroId::Fedora42 => {
-            r##"BEST_MIRROR=""
-BEST_TIME="999"
-for M in "https://mirrors.tuna.tsinghua.edu.cn/fedora" "https://mirrors.ustc.edu.cn/fedora" "https://mirrors.aliyun.com/fedora"; do
-  T=$(curl -fsS -o /dev/null -w '%{time_total}' --max-time 3 "${M}/releases/42/Everything/x86_64/os/repodata/repomd.xml" 2>/dev/null || true)
-  if [ -n "$T" ]; then
-    IS_BETTER=$(awk -v t="$T" -v b="$BEST_TIME" 'BEGIN { print (t < b) ? 1 : 0 }')
-    if [ "$IS_BETTER" = "1" ]; then BEST_TIME="$T"; BEST_MIRROR="$M"; fi
-  fi
-done
+            r##"BEST_MIRROR=$(probe_fastest_mirror "" "/releases/42/Everything/x86_64/os/repodata/repomd.xml" \
+  "https://mirrors.tuna.tsinghua.edu.cn/fedora" "https://mirrors.ustc.edu.cn/fedora" "https://mirrors.aliyun.com/fedora")
 if [ -n "$BEST_MIRROR" ]; then
   python3 - "$BEST_MIRROR" <<'PY'
 import os, re, sys
@@ -635,19 +612,37 @@ fi
     let pkg_install_block = if distro.pkg_manager() == "apt" {
         format!(
             r#"export DEBIAN_FRONTEND=noninteractive
+export MAN_DISABLE_DB=1
+cat <<'EOF' > /etc/apt/apt.conf.d/99ntscvm-fast
+Acquire::ForceIPv4 "true";
+Acquire::Languages "none";
+Acquire::http::Pipeline-Depth "5";
+Acquire::Retries "3";
+Acquire::http::Timeout "20";
+Acquire::https::Timeout "20";
+EOF
+APT_PROV_OPTS=(-y --no-install-recommends -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-unsafe-io)
 echo "wireshark-common wireshark-common/install-setuid boolean true" | debconf-set-selections || true
 apt-get update
-apt-get install -y --no-install-recommends python3 python3-aiohttp openssh-server curl ca-certificates cloud-guest-utils e2fsprogs parted
+apt-get install "${{APT_PROV_OPTS[@]}}" python3 python3-aiohttp openssh-server curl ca-certificates cloud-guest-utils e2fsprogs parted
 if ! python3 -c "import aiohttp" 2>/dev/null; then
-  apt-get install -y --no-install-recommends python3-pip
+  apt-get install "${{APT_PROV_OPTS[@]}}" python3-pip
   pip3 install --break-system-packages aiohttp
 fi
 python3 -c "import aiohttp"
-report_progress 4 6 "toolkits" "Installing selected toolkits"
-if [ -n "{pkgs_space}" ]; then
-  apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" {pkgs_space} || {{
-    for P in {pkgs_space}; do
-      apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" "$P" || true
+if [ -n "{core_pkgs_space}" ]; then
+  report_progress 3 6 "toolkits" "Installing networking & security toolkits"
+  apt-get install "${{APT_PROV_OPTS[@]}}" {core_pkgs_space} || {{
+    for P in {core_pkgs_space}; do
+      apt-get install "${{APT_PROV_OPTS[@]}}" "$P" || true
+    done
+  }}
+fi
+if [ -n "{desktop_pkgs_space}" ]; then
+  report_progress 4 6 "desktop" "Installing XFCE desktop, VNC, RDP & Wireshark"
+  apt-get install "${{APT_PROV_OPTS[@]}}" {desktop_pkgs_space} || {{
+    for P in {desktop_pkgs_space}; do
+      apt-get install "${{APT_PROV_OPTS[@]}}" "$P" || true
     done
   }}
 fi
@@ -657,15 +652,27 @@ rm -rf /var/lib/apt/lists/*
         )
     } else {
         format!(
-            r#"dnf makecache
+            r#"grep -q '^ip_resolve=' /etc/dnf/dnf.conf 2>/dev/null || echo 'ip_resolve=4' >> /etc/dnf/dnf.conf
+grep -q '^max_parallel_downloads=' /etc/dnf/dnf.conf 2>/dev/null || echo 'max_parallel_downloads=6' >> /etc/dnf/dnf.conf
+grep -q '^timeout=' /etc/dnf/dnf.conf 2>/dev/null || echo 'timeout=20' >> /etc/dnf/dnf.conf
+grep -q '^retries=' /etc/dnf/dnf.conf 2>/dev/null || echo 'retries=3' >> /etc/dnf/dnf.conf
+dnf makecache
 dnf install -y --allowerasing python3 python3-pip openssh-server ca-certificates cloud-utils-growpart e2fsprogs xfsprogs parted
 dnf install -y --allowerasing python3-aiohttp || pip3 install aiohttp
 python3 -c "import aiohttp"
 systemctl enable sshd
-report_progress 4 6 "toolkits" "Installing selected toolkits"
-if [ -n "{pkgs_space}" ]; then
-  dnf install -y --allowerasing --skip-broken {pkgs_space} || {{
-    for P in {pkgs_space}; do
+if [ -n "{core_pkgs_space}" ]; then
+  report_progress 3 6 "toolkits" "Installing networking & security toolkits"
+  dnf install -y --allowerasing --skip-broken {core_pkgs_space} || {{
+    for P in {core_pkgs_space}; do
+      dnf install -y --allowerasing "$P" || true
+    done
+  }}
+fi
+if [ -n "{desktop_pkgs_space}" ]; then
+  report_progress 4 6 "desktop" "Installing XFCE desktop, VNC, RDP & Wireshark"
+  dnf install -y --allowerasing --skip-broken {desktop_pkgs_space} || {{
+    for P in {desktop_pkgs_space}; do
       dnf install -y --allowerasing "$P" || true
     done
   }}
@@ -714,9 +721,56 @@ report_progress() {{
     -d "$payload" >/dev/null 2>&1 || true
 }}
 
+probe_fastest_mirror() {{
+  local fallback="$1"
+  local probe_path="$2"
+  shift 2
+  local tmpdir
+  tmpdir=$(mktemp -d)
+  local idx=0
+  for M in "$@"; do
+    idx=$((idx + 1))
+    (
+      TARGET_URL="${{M}}${{probe_path}}"
+      if [[ "$probe_path" == */repodata/repomd.xml ]]; then
+        XML=$(curl -4 -fsS --connect-timeout 3 --max-time 5 "$TARGET_URL" 2>/dev/null || true)
+        REL=$(printf '%s' "$XML" | grep -oE 'href="repodata/[^"]+primary\.xml\.(zst|gz|xz)"' | head -n 1 | sed 's/href="//;s/"$//')
+        if [ -n "$REL" ]; then
+          REPO_BASE="${{TARGET_URL%/repodata/repomd.xml}}"
+          TARGET_URL="${{REPO_BASE}}/${{REL}}"
+        fi
+      fi
+      STATS=$(curl -4 -fsS -r 0-2097151 -o /dev/null -w '%{{speed_download}} %{{size_download}}' --connect-timeout 3 --max-time 6 "$TARGET_URL" 2>/dev/null || true)
+      SPD=$(printf '%s' "$STATS" | awk '{{printf "%d", $1}}')
+      SZ=$(printf '%s' "$STATS" | awk '{{printf "%d", $2}}')
+      if [ -n "$SPD" ] && [ "$SPD" -gt 0 ] && [ -n "$SZ" ] && [ "$SZ" -ge 65536 ]; then
+        printf '%d %s\n' "$SPD" "$M" > "${{tmpdir}}/${{idx}}"
+      fi
+    ) &
+  done
+  wait
+  local top_line
+  top_line=$(cat "${{tmpdir}}"/* 2>/dev/null | sort -rn | head -n 1)
+  rm -rf "$tmpdir"
+  if [ -n "$top_line" ]; then
+    local best_spd best_url
+    best_spd=$(printf '%s' "$top_line" | awk '{{print $1}}')
+    best_url=$(printf '%s' "$top_line" | awk '{{print $2}}')
+    printf '%d' "$((best_spd / 1024))" > /tmp/ntscvm-mirror-kbps
+    printf '%s' "$best_url"
+  else
+    printf '0' > /tmp/ntscvm-mirror-kbps
+    printf '%s' "$fallback"
+  fi
+}}
+
 {proxy_block}
-report_progress 1 6 "mirror" "Probing fastest package mirror"
+report_progress 1 6 "mirror" "Benchmarking mirror download throughput"
 {mirror_setup}
+MIRROR_KBPS=$(cat /tmp/ntscvm-mirror-kbps 2>/dev/null || echo 0)
+if [ -n "${{BEST_MIRROR:-}}" ] && [ "$MIRROR_KBPS" -gt 0 ]; then
+  report_progress 1 6 "mirror" "Selected ${{BEST_MIRROR}} (${{MIRROR_KBPS}} KB/s)"
+fi
 
 report_progress 2 6 "base" "Installing runtime prerequisites"
 {pkg_install_block}
@@ -738,15 +792,32 @@ fi
 
 report_progress 6 6 "finalize" "Configuring fast fw_cfg boot"
 rm -f /etc/cloud/cloud-init.disabled
-for unit in cloud-init-local cloud-init cloud-init-main cloud-init-network cloud-config cloud-final; do
+for unit in cloud-init-local cloud-init cloud-init-main cloud-init-network cloud-config cloud-final cloud-init-hotplugd; do
   mkdir -p "/etc/systemd/system/${{unit}}.service.d"
   cat <<'EOF' > "/etc/systemd/system/${{unit}}.service.d/ntscvm.conf"
 [Unit]
 ConditionPathExists=!/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw
 EOF
 done
+for unit in systemd-networkd-wait-online.service NetworkManager-wait-online.service apt-daily.timer apt-daily-upgrade.timer man-db.timer e2scrub_all.timer; do
+  systemctl disable "$unit" >/dev/null 2>&1 || true
+done
+if [ -d /etc/default/grub.d ] || [ -f /etc/default/grub ]; then
+  mkdir -p /etc/default/grub.d
+  cat <<'EOF' > /etc/default/grub.d/99-ntscvm-fastboot.cfg
+GRUB_TIMEOUT=0
+GRUB_RECORDFAIL_TIMEOUT=0
+GRUB_TIMEOUT_STYLE=hidden
+EOF
+  if command -v update-grub >/dev/null 2>&1; then
+    update-grub >/dev/null 2>&1 || true
+  elif command -v grub2-mkconfig >/dev/null 2>&1 && [ -f /boot/grub2/grub.cfg ]; then
+    grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1 || true
+  fi
+fi
 systemctl daemon-reload || true
 echo '{{"distro":"{distro}"}}' > /var/lib/ntscvm/provisioned.json
+printf '%s\n' '{agent_rev}' > /var/lib/ntscvm/agent-rev
 sync
 report_progress 6 6 "done" "Provisioning complete"
 "#,
@@ -758,6 +829,7 @@ report_progress 6 6 "done" "Provisioning complete"
         wireshark_perm_block = wireshark_perm_block,
         desktop_finalize = desktop_finalize,
         distro = distro.as_str(),
+        agent_rev = EMBEDDED_AGENT_REV,
     )
 }
 
@@ -937,6 +1009,14 @@ mod tests {
             assert!(script.contains("ntscvm-agent.service"));
             assert!(script.contains("ConditionPathExists=!/sys/firmware/qemu_fw_cfg"));
             assert!(script.contains("cloud-init-network"));
+            assert!(script.contains("-r 0-2097151"));
+            assert!(script.contains("speed_download"));
+            if distro.pkg_manager() == "apt" {
+                assert!(script.contains(r#"Acquire::Languages "none";"#));
+                assert!(script.contains("--force-unsafe-io"));
+                assert!(script.contains("fonts-wqy-microhei"));
+                assert!(!script.contains("fonts-noto-cjk"));
+            }
             assert!(!script.contains("cloud-init clean"));
             assert!(script.contains(&format!(r#"{{"distro":"{}"}}"#, distro.as_str())));
         }

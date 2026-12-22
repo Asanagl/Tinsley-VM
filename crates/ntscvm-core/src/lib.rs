@@ -4,6 +4,7 @@
 pub mod agent_client;
 pub mod arch;
 pub mod config;
+pub mod diagnose;
 pub mod doctor;
 pub mod downloader;
 pub mod events;
@@ -19,6 +20,10 @@ pub mod secrets;
 
 pub use agent_client::AgentClient;
 pub use arch::*;
+pub use diagnose::{
+    CacheCleanResult, FailureDiagnosis, HostProxyDetection, ProvisionLogChunk, RemediationAction,
+    RemediationActionKind,
+};
 pub use host_metrics::HostMetricsSampler;
 pub use job_object::JobObject;
 pub use lock::InstanceLock;

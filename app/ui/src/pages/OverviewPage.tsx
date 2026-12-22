@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -14,13 +14,19 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import type { AppSnapshot } from '../lib/types';
-import { formatUptime, ipc } from '../lib/ipc';
+import type {
+  AppSnapshot,
+  FailureDiagnosis,
+  RemediationAction,
+  RemediationActionKind,
+} from '../lib/types';
+import { formatBytes, formatUptime, ipc } from '../lib/ipc';
 import type { TelemetrySample } from '../hooks/useTelemetryHistory';
 import { Sparkline } from '../components/Sparkline';
 import { HostFootprintCard } from '../components/HostFootprintCard';
 import { NetworkMap } from '../components/NetworkMap';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { DiagnosisCard } from '../components/DiagnosisCard';
 import type { PageId } from '../components/Sidebar';
 
 interface OverviewPageProps {
@@ -37,7 +43,32 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
 
     const [busyAction, setBusyAction] = useState<string | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
+    const [diagnosis, setDiagnosis] = useState<FailureDiagnosis | null>(null);
+    const [remediationBusy, setRemediationBusy] = useState<RemediationActionKind | null>(null);
+    const [remediationFeedback, setRemediationFeedback] = useState<string | null>(null);
     const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
+
+    const activeError = actionError || runtime.error_message || null;
+
+    useEffect(() => {
+      if (!activeError) {
+        setDiagnosis(null);
+        setRemediationFeedback(null);
+        return;
+      }
+      let cancelled = false;
+      void ipc
+        .diagnoseFailure(activeError)
+        .then((diag) => {
+          if (!cancelled) setDiagnosis(diag);
+        })
+        .catch(() => {
+          if (!cancelled) setDiagnosis(null);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [activeError]);
 
     const running = runtime.state === 'Running';
     const transition =
@@ -84,6 +115,71 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
     const handleOpenInstallDir = () => {
       if (!install_drive?.exe_path) return;
       void ipc.openFolder(install_drive.exe_path).catch((e) => setActionError(String(e)));
+    };
+
+    const handleRemediationAction = async (act: RemediationAction) => {
+      setRemediationBusy(act.kind);
+      setRemediationFeedback(null);
+      try {
+        switch (act.kind) {
+          case 'enable_whpx':
+            await ipc.enableWhpx();
+            setRemediationFeedback(t('wizard.whpxElevatedOk'));
+            break;
+          case 'clear_download_cache': {
+            const res = await ipc.clearDownloadCache();
+            setRemediationFeedback(
+              res.removed_files > 0
+                ? t('settings.cacheCleaned', {
+                    count: res.removed_files,
+                    size: formatBytes(res.freed_bytes),
+                  })
+                : t('settings.cacheAlreadyClean')
+            );
+            break;
+          }
+          case 'detect_host_proxy': {
+            const det = await ipc.detectHostProxy();
+            if (det.detected_port) {
+              await ipc.syncHostProxy(det.detected_port);
+              setRemediationFeedback(
+                t('settings.proxyDetected', {
+                  port: det.detected_port,
+                  source: det.source ?? 'local',
+                })
+              );
+              await onRefresh();
+            } else {
+              setRemediationFeedback(t('settings.proxyNotFound'));
+            }
+            break;
+          }
+          case 'probe_mirrors':
+            onNavigate('wizard');
+            break;
+          case 'migrate_storage':
+            onNavigate('settings');
+            break;
+          case 'open_install_dir':
+            await ipc.openInstallDir();
+            break;
+          case 'open_wizard':
+            onNavigate('wizard');
+            break;
+          case 'export_diagnostics': {
+            const res = await ipc.exportDiagnostics();
+            setRemediationFeedback(t('settings.diagExported', { path: res.zip_path }));
+            break;
+          }
+          case 'retry_deploy':
+            await runAction('start', () => ipc.startVm());
+            break;
+        }
+      } catch (e) {
+        setRemediationFeedback(e instanceof Error ? e.message : String(e));
+      } finally {
+        setRemediationBusy(null);
+      }
     };
 
     const statusTagCls =
@@ -160,10 +256,20 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
           </div>
         )}
 
-        {(actionError || runtime.error_message) && (
-          <div className="notice-banner error" role="alert">
-            {actionError || runtime.error_message}
-          </div>
+        {diagnosis ? (
+          <DiagnosisCard
+            diagnosis={diagnosis}
+            busyAction={remediationBusy}
+            feedback={remediationFeedback}
+            onAction={handleRemediationAction}
+            onDismiss={actionError ? () => setActionError(null) : undefined}
+          />
+        ) : (
+          activeError && (
+            <div className="notice-banner error" role="alert">
+              {activeError}
+            </div>
+          )
         )}
 
         <section className="card hero-strip">

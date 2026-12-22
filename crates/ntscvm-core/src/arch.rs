@@ -346,6 +346,23 @@ impl AccelMode {
             AccelMode::Tcg => AccelMode::Tcg,
         }
     }
+
+    pub fn as_log_str(self) -> &'static str {
+        match self {
+            AccelMode::Whpx => {
+                #[cfg(target_os = "linux")]
+                {
+                    "kvm"
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "whpx"
+                }
+            }
+            AccelMode::Tcg => "tcg",
+            AccelMode::Auto => "auto",
+        }
+    }
 }
 
 /// Guest graphical desktop session mode (`plan.md` §2 & §8.1).
@@ -581,6 +598,8 @@ pub struct VmConfig {
     pub apt_mirror: String,
     #[serde(default, alias = "hostProxyPort")]
     pub host_proxy_port: Option<u16>,
+    #[serde(default, alias = "downloadUseProxy")]
+    pub download_use_proxy: bool,
     #[serde(default, alias = "portForwards")]
     pub port_forwards: Vec<PortForwardRule>,
     #[serde(default = "default_disk_gb", alias = "systemDiskGb")]
@@ -619,6 +638,7 @@ impl VmConfig {
             storage_dir: String::new(),
             apt_mirror: default_apt_mirror(),
             host_proxy_port: None,
+            download_use_proxy: false,
             port_forwards: Vec::new(),
             system_disk_gb: default_disk_gb(),
             home_disk_gb: default_disk_gb(),

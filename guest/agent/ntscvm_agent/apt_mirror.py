@@ -50,27 +50,39 @@ DISTRO_MIRRORS: dict[str, dict[str, str]] = {
 }
 
 DISTRO_PROBE_SUFFIX: dict[str, str] = {
-    "debian13": "/dists/trixie/Release",
-    "ubuntu2404": "/dists/noble/Release",
-    "kali": "/dists/kali-rolling/Release",
-    "centos_stream9": "/9-stream/BaseOS/x86_64/os/repodata/repomd.xml",
+    "debian13": "/dists/trixie/main/binary-amd64/Packages.xz",
+    "ubuntu2404": "/dists/noble/main/binary-amd64/Packages.xz",
+    "kali": "/dists/kali-rolling/main/binary-amd64/Packages.gz",
+    "centos_stream9": "/9-stream/BaseOS/x86_64/os/images/pxeboot/vmlinuz",
     "fedora42": "/releases/42/Everything/x86_64/os/repodata/repomd.xml",
 }
 
 ProbeFn = Callable[[str, str], Awaitable[float | None]]
 
 
-async def _default_probe(name: str, base_url: str, probe_suffix: str = "/dists/trixie/Release") -> float | None:
-    """Measure HTTP HEAD latency in milliseconds for a package mirror."""
+async def _default_probe(
+    name: str, base_url: str, probe_suffix: str = "/dists/trixie/main/binary-amd64/Packages.xz"
+) -> float | None:
+    """Measure effective ms-per-1MB throughput (lower is faster) via Range GET."""
     test_url = f"{base_url.rstrip('/')}{probe_suffix}"
-    timeout = aiohttp.ClientTimeout(total=4.0)
+    timeout = aiohttp.ClientTimeout(total=6.0, connect=3.0)
+    headers = {"Range": "bytes=0-1048575"}
     start = time.monotonic()
     try:
         async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
-            async with session.head(test_url, allow_redirects=True) as resp:
-                if resp.status < 400:
-                    return round((time.monotonic() - start) * 1000.0, 2)
-                return None
+            async with session.get(test_url, headers=headers, allow_redirects=True) as resp:
+                if resp.status >= 400:
+                    return None
+                total_bytes = 0
+                async for chunk in resp.content.iter_chunked(65536):
+                    total_bytes += len(chunk)
+                    if total_bytes >= 1_048_576:
+                        break
+                elapsed_ms = max((time.monotonic() - start) * 1000.0, 1.0)
+                if total_bytes >= 65536:
+                    # Normalize to effective ms per 1 MB so faster sustained throughput wins.
+                    return round(elapsed_ms * (1_048_576.0 / total_bytes), 2)
+                return round(elapsed_ms, 2)
     except Exception:
         return None
 

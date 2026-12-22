@@ -24,6 +24,148 @@ class DesktopStartError(RuntimeError):
     """Raised when starting a desktop session fails or exits prematurely."""
 
 
+# Standard FIPS 46-3 DES tables for RFB 3.8 VNC password obfuscation fallback.
+_DES_IP = (
+    58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
+    62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+    57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+    61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+)
+_DES_FP = (
+    40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
+    38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+    36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+    34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+)
+_DES_E = (
+    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11,
+    12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18, 19, 20, 21, 20, 21,
+    22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+)
+_DES_P = (
+    16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
+    2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
+)
+_DES_PC1 = (
+    57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18,
+    10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+    63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22,
+    14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+)
+_DES_PC2 = (
+    14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10,
+    23, 19, 12, 4, 26, 8, 16, 7, 27, 20, 13, 2,
+    41, 52, 31, 37, 47, 55, 30, 40, 51, 45, 33, 48,
+    44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+)
+_DES_SHIFTS = (1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1)
+_DES_SBOX = (
+    (14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7,
+     0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
+     4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0,
+     15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13),
+    (15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10,
+     3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5,
+     0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15,
+     13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9),
+    (10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8,
+     13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
+     13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7,
+     1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12),
+    (7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15,
+     13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
+     10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4,
+     3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14),
+    (2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9,
+     14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
+     4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14,
+     11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3),
+    (12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11,
+     10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
+     9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
+     4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13),
+    (4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
+     13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
+     1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
+     6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12),
+    (13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
+     1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
+     7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
+     2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11),
+)
+# Bit-reversed standard RFB d3des fixed key (0x17,0x52,0x6b,0x06,0x23,0x4e,0x58,0x07).
+_RFB_FIXED_KEY = bytes((0xE8, 0x4A, 0xD6, 0x60, 0xC4, 0x72, 0x1A, 0xE0))
+
+
+def _des_permute(val: int, table: tuple[int, ...], width: int) -> int:
+    out = 0
+    for pos in table:
+        out = (out << 1) | ((val >> (width - pos)) & 1)
+    return out
+
+
+def encode_rfb_vnc_password(password: str) -> bytes:
+    """Encode a VNC password into the standard 8-byte RFB/TigerVNC passwd file format."""
+    raw = password.encode("utf-8")[:8].ljust(8, b"\x00")
+    block = int.from_bytes(raw, "big")
+    key = int.from_bytes(_RFB_FIXED_KEY, "big")
+    k56 = _des_permute(key, _DES_PC1, 64)
+    c = (k56 >> 28) & 0x0FFFFFFF
+    d = k56 & 0x0FFFFFFF
+    subkeys: list[int] = []
+    for sh in _DES_SHIFTS:
+        c = ((c << sh) | (c >> (28 - sh))) & 0x0FFFFFFF
+        d = ((d << sh) | (d >> (28 - sh))) & 0x0FFFFFFF
+        subkeys.append(_des_permute((c << 28) | d, _DES_PC2, 56))
+    ip = _des_permute(block, _DES_IP, 64)
+    left = (ip >> 32) & 0xFFFFFFFF
+    right = ip & 0xFFFFFFFF
+    for sk in subkeys:
+        er = _des_permute(right, _DES_E, 32) ^ sk
+        s_out = 0
+        for box_idx in range(8):
+            chunk = (er >> (42 - box_idx * 6)) & 0x3F
+            row = ((chunk & 0x20) >> 4) | (chunk & 1)
+            col = (chunk >> 1) & 0x0F
+            s_out = (s_out << 4) | _DES_SBOX[box_idx][row * 16 + col]
+        f = _des_permute(s_out, _DES_P, 32)
+        left, right = right, left ^ f
+    pre = (right << 32) | left
+    return _des_permute(pre, _DES_FP, 64).to_bytes(8, "big")
+
+
+def find_vncpasswd_binary() -> str | None:
+    """Locate vncpasswd or tigervncpasswd across PATH and standard /usr/bin paths."""
+    for name in ("vncpasswd", "tigervncpasswd"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for candidate in ("/usr/bin/vncpasswd", "/usr/bin/tigervncpasswd"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+async def generate_vnc_passwd_bytes(password: str) -> bytes:
+    """Generate 8-byte VNC passwd file bytes using vncpasswd/tigervncpasswd or pure-Python DES."""
+    bin_path = find_vncpasswd_binary()
+    if bin_path:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                bin_path,
+                "-f",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out, _ = await proc.communicate(f"{password}\n".encode("utf-8"))
+            if proc.returncode == 0 and out:
+                return out
+        except OSError as exc:
+            logger.warning("Failed to run %s, using pure-Python RFB DES fallback: %s", bin_path, exc)
+    return encode_rfb_vnc_password(password)
+
+
 async def _default_runner(cmd: list[str]) -> tuple[int, str, str]:
     proc = await asyncio.create_subprocess_exec(
         *cmd,
@@ -229,25 +371,10 @@ class DesktopManager:
             return vnc_passwd_path.is_file()
         if any(ch in password for ch in ("\r", "\n", "\x00")):
             raise DesktopStartError("Configured VNC password contains invalid control characters")
-        if vnc_passwd_path.is_file():
+        if vnc_passwd_path.is_file() and vnc_passwd_path.stat().st_size >= 8:
             return True
-        if not shutil.which("vncpasswd"):
-            raise DesktopStartError("VNC password configured but vncpasswd binary is missing")
         vnc_passwd_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "vncpasswd",
-                "-f",
-                stdin=asyncio.subprocess.PIPE,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out, err = await proc.communicate(f"{password}\n".encode("utf-8"))
-        except OSError as exc:
-            raise DesktopStartError(f"Failed to execute vncpasswd: {exc}") from exc
-        if proc.returncode != 0 or not out:
-            detail = err.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
-            raise DesktopStartError(f"Failed to generate VNC password file: {detail}")
+        out = await generate_vnc_passwd_bytes(password)
         vnc_passwd_path.write_bytes(out)
         if os.name == "posix":
             os.chmod(vnc_passwd_path, 0o600)
@@ -258,7 +385,15 @@ class DesktopManager:
         vnc_dir = self._home_root / ".vnc"
         vnc_dir.mkdir(parents=True, exist_ok=True)
         xstartup = vnc_dir / "xstartup"
-        if not xstartup.is_file():
+        needs_write = not xstartup.is_file()
+        if not needs_write:
+            try:
+                content = xstartup.read_text(encoding="utf-8", errors="replace")
+                if "dbus-launch" not in content and "dbus-run-session" not in content:
+                    needs_write = True
+            except OSError:
+                needs_write = True
+        if needs_write:
             xstartup.write_text(
                 "#!/bin/sh\n"
                 "unset SESSION_MANAGER\n"
@@ -389,19 +524,24 @@ class DesktopManager:
                 ws_args = ["websockify"]
                 if os.path.isdir("/usr/share/novnc"):
                     ws_args.extend(["--web", "/usr/share/novnc"])
-                ws_args.extend([f"127.0.0.1:{self.state.novnc_port}", f"127.0.0.1:{self.state.vnc_port}"])
+                # Bind 0.0.0.0 inside the guest so QEMU SLIRP hostfwd (10.0.2.15:6080) can reach it;
+                # host-side exposure remains strictly locked to 127.0.0.1 in QEMU hostfwd args.
+                ws_args.extend([f"0.0.0.0:{self.state.novnc_port}", f"127.0.0.1:{self.state.vnc_port}"])
                 self._websockify_proc = await asyncio.create_subprocess_exec(
                     *ws_args,
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
                 )
         except OSError as exc:
             raise DesktopStartError(f"Failed to start websockify: {exc}") from exc
 
         await asyncio.sleep(0.2)
         if self._websockify_proc.returncode is not None:
+            ws_err = ""
+            if self._websockify_proc.stderr is not None:
+                ws_err = (await self._websockify_proc.stderr.read()).decode("utf-8", errors="replace").strip()
             raise DesktopStartError(
-                f"websockify exited prematurely with code {self._websockify_proc.returncode}"
+                ws_err or f"websockify exited prematurely with code {self._websockify_proc.returncode}"
             )
         if not await self._wait_for_port(self.state.vnc_port):
             raise DesktopStartError(f"VNC port {self.state.vnc_port} did not become ready")

@@ -1,0 +1,157 @@
+name: E2E Provisioning (Linux KVM & Windows TCG Smoke)
+
+on:
+  workflow_dispatch:
+    inputs:
+      distro:
+        description: "Distro to test (all, debian13, ubuntu2404, centos_stream9, fedora42, kali)"
+        required: false
+        default: "all"
+      run_windows_tcg:
+        description: "Run Windows TCG + CLI smoke check"
+        required: false
+        type: boolean
+        default: true
+  schedule:
+    # Weekly Sunday 03:00 UTC
+    - cron: "0 3 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-kvm-provision:
+    name: Linux KVM Provision (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian13, ubuntu2404, centos_stream9, fedora42, kali]
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.distro == 'all' || inputs.distro == matrix.distro }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install QEMU & KVM utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 qemu-utils xz-utils
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+            ls -la /dev/kvm
+          else
+            echo "::warning::/dev/kvm not available on this runner; QEMU will fall back to TCG"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build ntscvm CLI
+        run: cargo build --release -p ntscvm-cli
+
+      - name: Run host doctor & KVM preflight
+        env:
+          NTSCVM_DATA_DIR: ${{ runner.temp }}/ntscvm-e2e-${{ matrix.distro }}
+        run: |
+          ./target/release/ntscvm doctor --json | tee doctor.json
+          jq -e '.passed == true' doctor.json
+
+      - name: Provision ${{ matrix.distro }} via NoCloud & verify guest agent
+        id: provision
+        env:
+          NTSCVM_DATA_DIR: ${{ runner.temp }}/ntscvm-e2e-${{ matrix.distro }}
+        run: |
+          set -euo pipefail
+          CLI="./target/release/ntscvm"
+          START_TS=$(date +%s)
+
+          "$CLI" instance create \
+            --distro "${{ matrix.distro }}" \
+            --name "ci-${{ matrix.distro }}" \
+            --toolkits net_core \
+            --vcpus 2 \
+            --memory-mb 2048 \
+            --verbose
+
+          PROV_SECS=$(( $(date +%s) - START_TS ))
+          echo "Provisioning elapsed: ${PROV_SECS}s"
+
+          "$CLI" vm start
+          "$CLI" vm status --json | tee status.json
+          jq -e '.state == "Running"' status.json
+
+          "$CLI" exec -- "id && uname -a && df -h / /home"
+          "$CLI" pkg ls --json | jq -e '.toolkits | length >= 5'
+
+          "$CLI" port add --protocol tcp --bind 127.0.0.1 --host 18080 --guest 80 --name ci-smoke
+          "$CLI" port ls --json | jq -e 'any(.[]; .host_port == 18080)'
+          "$CLI" port rm pf-tcp-127_0_0_1-18080
+
+          "$CLI" vm stop
+          "$CLI" vm status --json | jq -e '.state == "Stopped"'
+
+          echo "| \`${{ matrix.distro }}\` | PASS | ${PROV_SECS}s |" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Export diagnostic bundle on failure
+        if: failure()
+        env:
+          NTSCVM_DATA_DIR: ${{ runner.temp }}/ntscvm-e2e-${{ matrix.distro }}
+        run: |
+          ./target/release/ntscvm diagnose --json || true
+          ./target/release/ntscvm logs --lines 120 || true
+          ./target/release/ntscvm diag -o "diag-${{ matrix.distro }}.zip" || true
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diag-${{ matrix.distro }}
+          path: diag-${{ matrix.distro }}.zip
+          if-no-files-found: ignore
+
+  windows-tcg-smoke:
+    name: Windows TCG & CLI Diagnostics Smoke
+    runs-on: windows-latest
+    timeout-minutes: 25
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_windows_tcg }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Fetch and verify QEMU Windows runtime
+        run: cargo run -p xtask -- fetch-runtime
+
+      - name: Build ntscvm CLI
+        run: cargo build --release -p ntscvm-cli
+
+      - name: Verify CLI doctor, cache clean, proxy detect, diagnose, and TCG runtime
+        shell: pwsh
+        env:
+          NTSCVM_DATA_DIR: ${{ runner.temp }}\ntscvm-win-smoke
+          NTSCVM_RUNTIME_DIR: ${{ github.workspace }}\runtime\qemu
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cli = ".\target\release\ntscvm.exe"
+
+          & $cli doctor --json | Tee-Object -Variable docOut
+          $doc = $docOut | ConvertFrom-Json
+          if (-not $doc.passed) { throw "Doctor check failed on windows-latest" }
+
+          & $cli cache clean --json | ConvertFrom-Json | Out-Null
+          & $cli proxy detect --json | ConvertFrom-Json | Out-Null
+
+          $diagJson = & $cli diagnose --error "WHPX unavailable, HypervisorPlatform missing" --json | ConvertFrom-Json
+          if ($diagJson.code -ne "whpx_disabled") {
+            throw "Expected whpx_disabled diagnosis, got $($diagJson.code)"
+          }
+
+          & $cli diag -o "win-smoke-diag.zip"
+          if (-not (Test-Path "win-smoke-diag.zip")) {
+            throw "Diagnostic zip not generated"
+          }
+
+          # Verify QEMU TCG accelerator & qemu-img qcow2 creation work cleanly on Windows runner
+          & ".\runtime\qemu\qemu-system-x86_64.exe" --version
+          & ".\runtime\qemu\qemu-img.exe" create -f qcow2 "$env:NTSCVM_DATA_DIR\tcg-smoke.qcow2" 64M
+          & ".\runtime\qemu\qemu-img.exe" info "$env:NTSCVM_DATA_DIR\tcg-smoke.qcow2"

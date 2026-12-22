@@ -347,13 +347,57 @@ fn validate_single_filename(raw: &str) -> CoreResult<String> {
     }
 }
 
+/// Build an HTTP client that NEVER silently inherits ambient/system proxy settings.
+/// When `proxy_port` is `None`, all requests connect directly; when `Some(port)`, all
+/// requests route explicitly through `http://127.0.0.1:<port>`.
+pub fn build_download_http_client(
+    proxy_port: Option<u16>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+    total_timeout: Option<Duration>,
+) -> CoreResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().no_proxy();
+    if let Some(t) = connect_timeout {
+        builder = builder.connect_timeout(t);
+    }
+    if let Some(t) = read_timeout {
+        builder = builder.read_timeout(t);
+    }
+    if let Some(t) = total_timeout {
+        builder = builder.timeout(t);
+    }
+    if let Some(port) = proxy_port {
+        if port == 0 {
+            return Err(CoreError::DownloadError(
+                "download proxy port must be 1..=65535".into(),
+            ));
+        }
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let proxy = reqwest::Proxy::all(&proxy_url)
+            .map_err(|e| CoreError::DownloadError(format!("invalid proxy `{proxy_url}`: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| CoreError::DownloadError(e.to_string()))
+}
+
 /// Probe mirrors for a manifest entry, resolving `{{FILENAME}}` if needed (e.g. Kali).
 pub async fn probe_entry_mirrors(
     entry: &ImageManifestEntry,
     timeout: Duration,
 ) -> Vec<MirrorProbe> {
+    probe_entry_mirrors_with_proxy(entry, timeout, None).await
+}
+
+/// Probe mirrors for a manifest entry using explicit direct (`None`) or localhost proxy (`Some(port)`).
+pub async fn probe_entry_mirrors_with_proxy(
+    entry: &ImageManifestEntry,
+    timeout: Duration,
+    proxy_port: Option<u16>,
+) -> Vec<MirrorProbe> {
     let resolved_name = if entry.mirrors.iter().any(|m| m.url.contains("{{FILENAME}}")) {
-        resolve_entry_checksum(entry)
+        resolve_entry_checksum_with_proxy(entry, proxy_port)
             .await
             .ok()
             .and_then(|(n, _)| n)
@@ -377,7 +421,7 @@ pub async fn probe_entry_mirrors(
             }
         })
         .collect();
-    probe_mirrors(&resolved, timeout).await
+    probe_mirrors_with_proxy(&resolved, timeout, proxy_port).await
 }
 
 /// Parse GNU (`<hash>  <name>`) or BSD/Fedora (`SHA256 (<name>) = <hash>`) checksum files.
@@ -437,6 +481,14 @@ pub fn parse_checksum_file(
 pub async fn resolve_entry_checksum(
     entry: &ImageManifestEntry,
 ) -> CoreResult<(Option<String>, String)> {
+    resolve_entry_checksum_with_proxy(entry, None).await
+}
+
+/// Resolve dynamic upstream checksum using explicit direct (`None`) or localhost proxy (`Some(port)`).
+pub async fn resolve_entry_checksum_with_proxy(
+    entry: &ImageManifestEntry,
+    proxy_port: Option<u16>,
+) -> CoreResult<(Option<String>, String)> {
     let alg = if entry.algorithm.is_empty() {
         "SHA256"
     } else {
@@ -455,10 +507,12 @@ pub async fn resolve_entry_checksum(
         .checksum_filename
         .as_deref()
         .unwrap_or(entry.filename.as_str());
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| CoreError::DownloadError(e.to_string()))?;
+    let client = build_download_http_client(
+        proxy_port,
+        Some(Duration::from_secs(10)),
+        None,
+        Some(Duration::from_secs(20)),
+    )?;
     let body = client
         .get(sums_url)
         .send()
@@ -482,12 +536,24 @@ pub async fn resolve_entry_checksum(
     Ok((Some(resolved_name), hash))
 }
 
-/// Concurrently probe mirrors using HTTP `Range: bytes=0-65535` to measure TTFB latency.
+/// Concurrently probe mirrors using HTTP `Range: bytes=0-65535` to measure TTFB latency (direct).
 pub async fn probe_mirrors(mirrors: &[MirrorSource], probe_timeout: Duration) -> Vec<MirrorProbe> {
-    let client = reqwest::Client::builder()
-        .timeout(probe_timeout)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    probe_mirrors_with_proxy(mirrors, probe_timeout, None).await
+}
+
+/// Concurrently probe mirrors using explicit direct (`None`) or localhost proxy (`Some(port)`).
+pub async fn probe_mirrors_with_proxy(
+    mirrors: &[MirrorSource],
+    probe_timeout: Duration,
+    proxy_port: Option<u16>,
+) -> Vec<MirrorProbe> {
+    let client = build_download_http_client(proxy_port, None, None, Some(probe_timeout))
+        .unwrap_or_else(|_| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap_or_default()
+        });
 
     let mut handles = Vec::with_capacity(mirrors.len());
     for mirror in mirrors {
@@ -534,6 +600,19 @@ pub async fn probe_mirrors(mirrors: &[MirrorSource], probe_timeout: Duration) ->
 pub async fn download_image<F>(
     paths: &AppPaths,
     entry: &ImageManifestEntry,
+    on_progress: F,
+) -> CoreResult<PathBuf>
+where
+    F: FnMut(DownloadProgress) + Send,
+{
+    download_image_with_proxy(paths, entry, None, on_progress).await
+}
+
+/// Download an image artifact using explicit direct (`None`) or localhost proxy (`Some(port)`).
+pub async fn download_image_with_proxy<F>(
+    paths: &AppPaths,
+    entry: &ImageManifestEntry,
+    proxy_port: Option<u16>,
     mut on_progress: F,
 ) -> CoreResult<PathBuf>
 where
@@ -557,7 +636,7 @@ where
     let (resolved_remote_name, expected_digest) = if is_real_hash_for(&entry.sha256, alg) {
         (entry.checksum_filename.clone(), entry.sha256.clone())
     } else if entry.checksum_url.is_some() {
-        match resolve_entry_checksum(entry).await {
+        match resolve_entry_checksum_with_proxy(entry, proxy_port).await {
             Ok((name, hash)) => (name, hash),
             Err(err) => {
                 // If an already verified local cloud image + sidecar matches offline, allow reuse.
@@ -695,7 +774,8 @@ where
         error: None,
     });
 
-    let probes = probe_mirrors(&resolved_mirrors, Duration::from_secs(5)).await;
+    let probes =
+        probe_mirrors_with_proxy(&resolved_mirrors, Duration::from_secs(5), proxy_port).await;
     let ordered_mirrors: Vec<MirrorSource> = probes
         .into_iter()
         .map(|p| MirrorSource {
@@ -706,11 +786,12 @@ where
         })
         .collect();
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| CoreError::DownloadError(e.to_string()))?;
+    let client = build_download_http_client(
+        proxy_port,
+        Some(Duration::from_secs(10)),
+        Some(Duration::from_secs(30)),
+        None,
+    )?;
 
     let mut last_error: Option<CoreError> = None;
 
@@ -1607,5 +1688,15 @@ mod tests {
         .unwrap();
         assert_eq!(kname, "kali-linux-2026.3-cloud-genericcloud-amd64.tar.xz");
         assert_eq!(khash, sha_256_b);
+    }
+
+    #[test]
+    fn download_http_client_supports_direct_and_explicit_proxy_port() {
+        assert!(build_download_http_client(None, Some(Duration::from_secs(5)), None, None).is_ok());
+        assert!(
+            build_download_http_client(Some(7897), Some(Duration::from_secs(5)), None, None)
+                .is_ok()
+        );
+        assert!(build_download_http_client(Some(0), None, None, None).is_err());
     }
 }

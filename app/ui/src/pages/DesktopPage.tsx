@@ -143,12 +143,15 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
   const handleQuickLaunch = async (app: 'firefox' | 'wireshark' | 'xfce4-terminal') => {
     if (!sessionActive) return;
     setErrorMsg(null);
+    const displayPrefix = vncActive
+      ? 'DISPLAY=:1'
+      : 'DISPLAY=$(ls /tmp/.X11-unix 2>/dev/null | sed -n "s/^X/:/p" | head -n 1); DISPLAY=${DISPLAY:-:10}';
     const cmd =
       app === 'firefox'
-        ? 'if command -v firefox-esr >/dev/null 2>&1; then nohup firefox-esr >/dev/null 2>&1 & else nohup firefox >/dev/null 2>&1 & fi'
+        ? `${displayPrefix}; export DISPLAY; if command -v firefox-esr >/dev/null 2>&1; then nohup firefox-esr >/dev/null 2>&1 & else nohup firefox >/dev/null 2>&1 & fi`
         : app === 'wireshark'
-        ? 'nohup wireshark >/dev/null 2>&1 &'
-        : 'nohup xfce4-terminal >/dev/null 2>&1 &';
+        ? `${displayPrefix}; export DISPLAY; nohup wireshark >/dev/null 2>&1 &`
+        : `${displayPrefix}; export DISPLAY; nohup xfce4-terminal >/dev/null 2>&1 &`;
     try {
       await ipc.execInGuest(cmd);
     } catch (e) {
@@ -191,6 +194,7 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
       upgradeProgress && upgradeProgress.total_bytes > 0
         ? Math.round((upgradeProgress.downloaded_bytes / upgradeProgress.total_bytes) * 100)
         : 0;
+    const needsStartFirst = Boolean(!running && activeInstance && !activeInstance.legacy_prebuilt);
     return (
       <div className="section-gap">
         <div className="page-header">
@@ -207,20 +211,33 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
             <h2 className="section-label" style={{ margin: 0 }}>{t('desktop.upgradeRequired')}</h2>
           </div>
           <p className="section-desc" style={{ marginBottom: 14 }}>
-            {t('desktop.upgradeDesc')}
+            {needsStartFirst ? t('desktop.upgradeStartFirst') : t('desktop.upgradeDesc')}
           </p>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={busy}
-            onClick={handleUpgrade}
-          >
-            <Download size={15} />
-            <span>{busy ? t('desktop.upgrading') : t('desktop.upgradeBtn')}</span>
-          </button>
+          <div className="btn-group">
+            {needsStartFirst ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => onNavigate('overview')}
+              >
+                <Rocket size={15} />
+                <span>{t('terminal.goOverview')}</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={handleUpgrade}
+              >
+                <Download size={15} />
+                <span>{busy ? t('desktop.upgrading') : t('desktop.upgradeBtn')}</span>
+              </button>
+            )}
+          </div>
           {upgradeProgress && (
             <div style={{ marginTop: 14 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 4 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6 }}>
                 <span>{upgradeProgress.stage_message || upgradeProgress.phase}</span>
                 <span className="font-mono-code">
                   {upgradeProgress.total_bytes > 0
@@ -228,10 +245,13 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
                     : `${pct}%`}
                 </span>
               </div>
-              <div className="hairline-track thick">
+              <div className="hairline-track thick stacked">
                 <div
-                  className="hairline-fill"
-                  style={{ width: `${pct}%`, background: 'var(--accent-primary)' }}
+                  className="hairline-layer"
+                  style={{
+                    transform: `scaleX(${(pct / 100).toFixed(4)})`,
+                    background: 'var(--accent-primary)',
+                  }}
                 />
               </div>
             </div>

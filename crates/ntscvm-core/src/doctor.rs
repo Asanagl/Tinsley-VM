@@ -329,7 +329,41 @@ fn check_whpx() -> (bool, DoctorCheck) {
         )
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let kvm_ok = Path::new("/dev/kvm").exists()
+            && std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm")
+                .is_ok();
+        if kvm_ok {
+            return (
+                true,
+                DoctorCheck {
+                    id: "whpx".into(),
+                    name: "KVM Hardware Acceleration".into(),
+                    status: CheckStatus::Pass,
+                    message: "/dev/kvm is accessible".into(),
+                    remediation: None,
+                    blocking: false,
+                },
+            );
+        }
+        return (
+            false,
+            DoctorCheck {
+                id: "whpx".into(),
+                name: "KVM Hardware Acceleration".into(),
+                status: CheckStatus::Warn,
+                message: "/dev/kvm is unavailable; falling back to TCG".into(),
+                remediation: None,
+                blocking: false,
+            },
+        );
+    }
+
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         (
             false,

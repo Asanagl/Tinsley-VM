@@ -69,8 +69,8 @@ enum Commands {
         /// Publisher display name
         #[arg(long, default_value = "NtscVM")]
         publisher_display_name: String,
-        /// 4-part MSIX version (e.g. 0.1.3.0)
-        #[arg(long, default_value = "0.1.3.0")]
+        /// 4-part MSIX version (e.g. 0.2.0.0)
+        #[arg(long, default_value = "0.2.0.0")]
         version: String,
         /// Optional PFX certificate path for signtool.exe
         #[arg(long)]
@@ -87,8 +87,8 @@ enum Commands {
     },
     /// Stage and package a self-contained portable zip distribution
     PackagePortable {
-        /// Portable version tag (e.g. 0.1.3)
-        #[arg(long, default_value = "0.1.3")]
+        /// Portable version tag (e.g. 0.2.0)
+        #[arg(long, default_value = "0.2.0")]
         version: String,
     },
     /// Package verified runtime/qemu/ into target/bundle/qemu-windows-amd64-<ver>.zip and print SHA-256

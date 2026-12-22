@@ -80,6 +80,40 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Classify a recent failure and suggest one-click remediation steps
+    Diagnose {
+        /// Optional error message to classify alongside serial logs & doctor report
+        #[arg(long)]
+        error: Option<String>,
+    },
+    /// Show sanitized trailing lines of VM serial or last provisioning log
+    Logs {
+        /// Maximum number of lines to print (1..=2000)
+        #[arg(long, default_value_t = 120)]
+        lines: usize,
+    },
+    /// Manage safe download cache cleanup (removes only *.part / *.tmp / *.checksum)
+    Cache {
+        #[command(subcommand)]
+        action: CacheCommands,
+    },
+    /// Detect active local host proxy settings
+    Proxy {
+        #[command(subcommand)]
+        action: ProxyCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheCommands {
+    /// Remove partial/temp download files while preserving verified images & VM disks
+    Clean,
+}
+
+#[derive(Debug, Subcommand)]
+enum ProxyCommands {
+    /// Probe Windows system proxy, environment variables, and common localhost ports
+    Detect,
 }
 
 #[derive(Debug, Subcommand)]
@@ -92,6 +126,12 @@ enum ImageCommands {
         /// Optional path to images-manifest.json
         #[arg(long)]
         manifest: Option<PathBuf>,
+        /// Route image download through localhost proxy
+        #[arg(long)]
+        use_proxy: bool,
+        /// Localhost proxy port (implies --use-proxy)
+        #[arg(long)]
+        proxy_port: Option<u16>,
     },
     /// Import a local .qcow2 image offline with optional SHA-256 verification
     Import {
@@ -184,6 +224,15 @@ enum InstanceCommands {
         vcpus: Option<u32>,
         #[arg(long)]
         memory_mb: Option<u32>,
+        /// Stream live sanitized host/guest/serial provisioning logs to stderr
+        #[arg(long)]
+        verbose: bool,
+        /// Route image download and provisioning through localhost proxy
+        #[arg(long)]
+        use_proxy: bool,
+        /// Localhost proxy port (implies --use-proxy)
+        #[arg(long)]
+        proxy_port: Option<u16>,
     },
     /// Switch active VM instance
     Use { id: String },
@@ -288,21 +337,37 @@ async fn main() -> Result<()> {
         }
 
         Commands::Image { action } => match action {
-            ImageCommands::Fetch { tier, manifest } => {
+            ImageCommands::Fetch {
+                tier,
+                manifest,
+                use_proxy,
+                proxy_port,
+            } => {
                 let tier = parse_tier(&tier)?;
+                let want_proxy = if use_proxy || proxy_port.is_some() {
+                    Some(true)
+                } else {
+                    None
+                };
                 let snap = manager
-                    .fetch_image(tier, manifest.as_deref(), |p| {
-                        if !cli.json {
-                            eprintln!(
-                                "[{:?}] {} {}/{} bytes ({} B/s)",
-                                p.phase,
-                                p.mirror_name,
-                                p.downloaded_bytes,
-                                p.total_bytes,
-                                p.speed_bps
-                            );
-                        }
-                    })
+                    .fetch_image_with_proxy(
+                        tier,
+                        manifest.as_deref(),
+                        want_proxy,
+                        proxy_port,
+                        |p| {
+                            if !cli.json {
+                                eprintln!(
+                                    "[{:?}] {} {}/{} bytes ({} B/s)",
+                                    p.phase,
+                                    p.mirror_name,
+                                    p.downloaded_bytes,
+                                    p.total_bytes,
+                                    p.speed_bps
+                                );
+                            }
+                        },
+                    )
                     .await?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&snap)?);
@@ -409,14 +474,22 @@ async fn main() -> Result<()> {
                 toolkits,
                 vcpus,
                 memory_mb,
+                verbose,
+                use_proxy,
+                proxy_port,
             } => {
                 let distro = parse_distro(&distro)?;
                 let kits = parse_toolkits(&toolkits)?;
                 let has_desktop = kits.contains(&ToolkitId::Desktop);
                 let resolved_vcpus = vcpus.unwrap_or(if has_desktop { 4 } else { 2 });
                 let resolved_mem = memory_mb.unwrap_or(if has_desktop { 3072 } else { 1536 });
-                let inst = manager
-                    .create_and_provision_instance(
+                let want_proxy = if use_proxy || proxy_port.is_some() {
+                    Some(true)
+                } else {
+                    None
+                };
+                let result = manager
+                    .create_and_provision_instance_with_logs(
                         CreateInstanceRequest {
                             name: name.unwrap_or_else(|| distro.display_name().to_string()),
                             distro,
@@ -424,6 +497,8 @@ async fn main() -> Result<()> {
                             vcpus: resolved_vcpus,
                             memory_mb: resolved_mem,
                             manifest_path: None,
+                            use_download_proxy: want_proxy,
+                            download_proxy_port: proxy_port,
                         },
                         |p| {
                             if !cli.json {
@@ -437,8 +512,29 @@ async fn main() -> Result<()> {
                                 eprintln!("[{:?}] {} {}", p.phase, p.mirror_name, detail);
                             }
                         },
+                        |chunk| {
+                            if !cli.json && (verbose || chunk.source != "serial") {
+                                for line in chunk.lines {
+                                    eprintln!("[{}] {}", chunk.source, line);
+                                }
+                            }
+                        },
                     )
-                    .await?;
+                    .await;
+                let inst = match result {
+                    Ok(inst) => inst,
+                    Err(err) => {
+                        if !cli.json {
+                            let diag = manager.diagnose_failure(&err.to_string());
+                            eprintln!("\n[Diagnosis: {}] {}", diag.code, diag.title);
+                            eprintln!("  {}", diag.summary);
+                            for act in &diag.actions {
+                                eprintln!("  - {}", act.label);
+                            }
+                        }
+                        return Err(err.into());
+                    }
+                };
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&inst)?);
                 } else {
@@ -757,6 +853,82 @@ async fn main() -> Result<()> {
                 println!("Sanitized diagnostic bundle written to: {written}");
             }
         }
+
+        Commands::Diagnose { error } => {
+            let msg = match error {
+                Some(e) => e,
+                None => manager
+                    .read_runtime_state()
+                    .ok()
+                    .and_then(|rt| rt.error_message)
+                    .unwrap_or_default(),
+            };
+            let diag = manager.diagnose_failure(&msg);
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&diag)?);
+            } else {
+                println!(
+                    "[{}] {} ({})",
+                    diag.severity.to_uppercase(),
+                    diag.title,
+                    diag.code
+                );
+                println!("{}", diag.summary);
+                if !diag.actions.is_empty() {
+                    println!("Recommended actions:");
+                    for act in &diag.actions {
+                        if let Some(cmd) = &act.command {
+                            println!("  - {}: {cmd}", act.label);
+                        } else {
+                            println!("  - {}", act.label);
+                        }
+                    }
+                }
+            }
+        }
+
+        Commands::Logs { lines } => {
+            let entries = manager.tail_instance_serial_log(lines)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else if entries.is_empty() {
+                println!("No serial or provisioning logs found.");
+            } else {
+                for line in entries {
+                    println!("{line}");
+                }
+            }
+        }
+
+        Commands::Cache { action } => match action {
+            CacheCommands::Clean => {
+                let res = manager.clear_download_cache()?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Removed {} temp/partial file(s), freed {} bytes.",
+                        res.removed_files, res.freed_bytes
+                    );
+                }
+            }
+        },
+
+        Commands::Proxy { action } => match action {
+            ProxyCommands::Detect => {
+                let res = manager.detect_host_proxy();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else if let Some(port) = res.detected_port {
+                    println!(
+                        "Detected host proxy on 127.0.0.1:{port} (source: {})",
+                        res.source.as_deref().unwrap_or("unknown")
+                    );
+                } else {
+                    println!("No active local host proxy detected.");
+                }
+            }
+        },
     }
 
     Ok(())

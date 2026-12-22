@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -10,6 +10,8 @@ import {
   HardDrive,
   RefreshCw,
   Rocket,
+  ShieldCheck,
+  Terminal,
   Upload,
   XCircle,
 } from 'lucide-react';
@@ -18,17 +20,26 @@ import type {
   DistroId,
   DoctorReport,
   DownloadProgress,
+  FailureDiagnosis,
   ImageTier,
   MirrorProbe,
+  RemediationAction,
+  RemediationActionKind,
   ToolkitId,
 } from '../lib/types';
 import { formatBytes, formatBps, ipc } from '../lib/ipc';
+import { isValidPort } from '../lib/encoding';
 import { useSafeTimeout } from '../hooks/useSafeTimeout';
+import { useSyncedDraft } from '../hooks/useSyncedDraft';
+import { DiagnosisCard } from '../components/DiagnosisCard';
+import { ProvisionLogPanel, type LogLineEntry } from '../components/ProvisionLogPanel';
+import type { PageId } from '../components/Sidebar';
 
 interface WizardPageProps {
   snapshot: AppSnapshot | null;
   onRefresh: () => Promise<void>;
   onComplete: () => void;
+  onNavigate?: (page: PageId) => void;
 }
 
 const DISTROS: { id: DistroId; pkgMgr: string }[] = [
@@ -46,6 +57,12 @@ const TOOLKITS: ToolkitId[] = [
   'dev_build',
   'desktop',
 ];
+
+function formatElapsed(totalSecs: number): string {
+  const m = Math.floor(totalSecs / 60);
+  const s = totalSecs % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
 
 function formatPhaseLabel(p: DownloadProgress, t: (key: string) => string): string {
   switch (p.phase) {
@@ -74,12 +91,15 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   snapshot,
   onRefresh,
   onComplete,
+  onNavigate,
 }) => {
   const { t } = useTranslation();
 
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
   const [copiedDism, setCopiedDism] = useState(false);
+  const [whpxBusy, setWhpxBusy] = useState(false);
+  const [whpxNotice, setWhpxNotice] = useState<string | null>(null);
 
   const [instanceName, setInstanceName] = useState('');
   const [distro, setDistro] = useState<DistroId>('debian13');
@@ -92,13 +112,89 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
 
   const [mirrors, setMirrors] = useState<MirrorProbe[]>([]);
   const [mirrorBusy, setMirrorBusy] = useState(false);
+  const { draft: downloadUseProxy, setDraft: setDownloadUseProxy } = useSyncedDraft(
+    snapshot?.config.download_use_proxy ?? false
+  );
+  const { draft: downloadProxyPort, setDraft: setDownloadProxyPort } = useSyncedDraft(
+    snapshot?.config.host_proxy_port ? String(snapshot.config.host_proxy_port) : ''
+  );
+  const [proxyDetectBusy, setProxyDetectBusy] = useState(false);
+  const [downloadRouteError, setDownloadRouteError] = useState<string | null>(null);
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
   const [deploying, setDeploying] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [deployElapsedSecs, setDeployElapsedSecs] = useState(0);
+  const [diagnosis, setDiagnosis] = useState<FailureDiagnosis | null>(null);
+  const [diagnosisScope, setDiagnosisScope] = useState<'top' | 'step3'>('top');
+  const [remediationBusy, setRemediationBusy] = useState<RemediationActionKind | null>(null);
+  const [remediationFeedback, setRemediationFeedback] = useState<string | null>(null);
+  const [logEntries, setLogEntries] = useState<LogLineEntry[]>([]);
+  const [logsOpen, setLogsOpen] = useState(false);
+  const [logsReloading, setLogsReloading] = useState(false);
+  const logSeqRef = useRef(0);
 
   const [localPath, setLocalPath] = useState('');
   const [importing, setImporting] = useState(false);
   const { schedule } = useSafeTimeout();
+
+  useEffect(() => {
+    if (!deploying) return;
+    const started = Date.now();
+    setDeployElapsedSecs(0);
+    const id = window.setInterval(() => {
+      setDeployElapsedSecs(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [deploying]);
+
+  const reportFailure = useCallback(async (err: unknown, scope: 'top' | 'step3' = 'step3') => {
+    const msg = err instanceof Error ? err.message : String(err);
+    setRemediationFeedback(null);
+    setDiagnosisScope(scope);
+    try {
+      const diag = await ipc.diagnoseFailure(msg);
+      setDiagnosis(diag);
+    } catch {
+      setDiagnosis({
+        code: 'unknown_error',
+        severity: 'error',
+        title: msg,
+        summary: msg,
+        detail: msg,
+        actions: [{ kind: 'export_diagnostics', label: 'Export Diagnostics', primary: true }],
+      });
+    }
+  }, []);
+
+  const appendLogLines = useCallback((source: string, lines: string[]) => {
+    if (lines.length === 0) return;
+    setLogEntries((prev) => {
+      const next = [
+        ...prev,
+        ...lines.map((text) => {
+          logSeqRef.current += 1;
+          return { id: logSeqRef.current, source, text };
+        }),
+      ];
+      return next.length > 600 ? next.slice(next.length - 600) : next;
+    });
+  }, []);
+
+  const handleLoadLastLog = useCallback(async () => {
+    setLogsReloading(true);
+    try {
+      const lines = await ipc.tailSerialLog(160);
+      logSeqRef.current = 0;
+      setLogEntries(
+        lines.map((text, idx) => {
+          logSeqRef.current = idx + 1;
+          return { id: idx + 1, source: 'serial', text };
+        })
+      );
+      setLogsOpen(true);
+    } finally {
+      setLogsReloading(false);
+    }
+  }, []);
 
   const runDoctor = useCallback(async () => {
     setDoctorBusy(true);
@@ -106,11 +202,11 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
       const rep = await ipc.runDoctor();
       setDoctor(rep);
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      void reportFailure(e, 'top');
     } finally {
       setDoctorBusy(false);
     }
-  }, []);
+  }, [reportFailure]);
 
   useEffect(() => {
     void runDoctor();
@@ -133,14 +229,50 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
     setMirrors([]);
   };
 
-  const handleProbeMirrors = async () => {
-    setMirrorBusy(true);
-    setErrorMsg(null);
+  const resolveDownloadProxy = ():
+    | { ok: true; useProxy: boolean; port: number | null }
+    | { ok: false } => {
+    setDownloadRouteError(null);
+    if (!downloadUseProxy) {
+      return { ok: true, useProxy: false, port: null };
+    }
+    const trimmed = downloadProxyPort.trim();
+    const parsed = Number(trimmed);
+    if (!trimmed || !isValidPort(parsed)) {
+      setDownloadRouteError(t('wizard.downloadProxyPortInvalid'));
+      return { ok: false };
+    }
+    return { ok: true, useProxy: true, port: parsed };
+  };
+
+  const handleDetectDownloadProxy = async () => {
+    setProxyDetectBusy(true);
+    setDownloadRouteError(null);
     try {
-      const list = await ipc.probeMirrors(tier, distro);
+      const det = await ipc.detectHostProxy();
+      if (det.detected_port) {
+        setDownloadUseProxy(true);
+        setDownloadProxyPort(String(det.detected_port));
+      } else {
+        setDownloadRouteError(t('settings.proxyNotFound'));
+      }
+    } catch (e) {
+      setDownloadRouteError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setProxyDetectBusy(false);
+    }
+  };
+
+  const handleProbeMirrors = async () => {
+    const route = resolveDownloadProxy();
+    if (!route.ok) return;
+    setMirrorBusy(true);
+    setDiagnosis(null);
+    try {
+      const list = await ipc.probeMirrors(tier, distro, route.useProxy, route.port);
       setMirrors(list);
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      await reportFailure(e);
     } finally {
       setMirrorBusy(false);
     }
@@ -148,12 +280,18 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
 
   const handleDeploy = async () => {
     if (doctor && !doctor.passed) {
-      setErrorMsg(t('wizard.deployBlocked'));
+      await reportFailure(t('wizard.deployBlocked'));
       return;
     }
+    const route = resolveDownloadProxy();
+    if (!route.ok) return;
     setDeploying(true);
-    setErrorMsg(null);
+    setDiagnosis(null);
+    setRemediationFeedback(null);
     setProgress(null);
+    setLogEntries([]);
+    logSeqRef.current = 0;
+    setLogsOpen(true);
     try {
       const targetName = instanceName.trim() || t(`distro.${distro}`);
       await ipc.createInstance(
@@ -162,13 +300,98 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
         selectedToolkits,
         vcpus,
         memoryMb,
-        (p) => setProgress(p)
+        (p) => setProgress(p),
+        (chunk) => appendLogLines(chunk.source, chunk.lines),
+        route.useProxy,
+        route.port
       );
       await onRefresh();
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      setProgress(null);
+      await reportFailure(e, 'step3');
     } finally {
       setDeploying(false);
+    }
+  };
+
+  const handleEnableWhpx = async () => {
+    setWhpxBusy(true);
+    setWhpxNotice(null);
+    try {
+      await ipc.enableWhpx();
+      setWhpxNotice(t('wizard.whpxElevatedOk'));
+    } catch (e) {
+      await reportFailure(e, 'top');
+    } finally {
+      setWhpxBusy(false);
+    }
+  };
+
+  const handleRemediationAction = async (act: RemediationAction) => {
+    setRemediationBusy(act.kind);
+    setRemediationFeedback(null);
+    try {
+      switch (act.kind) {
+        case 'enable_whpx':
+          await ipc.enableWhpx();
+          setRemediationFeedback(t('wizard.whpxElevatedOk'));
+          break;
+        case 'clear_download_cache': {
+          const res = await ipc.clearDownloadCache();
+          setRemediationFeedback(
+            res.removed_files > 0
+              ? t('settings.cacheCleaned', {
+                  count: res.removed_files,
+                  size: formatBytes(res.freed_bytes),
+                })
+              : t('settings.cacheAlreadyClean')
+          );
+          break;
+        }
+        case 'detect_host_proxy': {
+          const det = await ipc.detectHostProxy();
+          if (det.detected_port) {
+            await ipc.syncHostProxy(det.detected_port);
+            setDownloadUseProxy(true);
+            setDownloadProxyPort(String(det.detected_port));
+            setDownloadRouteError(null);
+            setRemediationFeedback(
+              t('settings.proxyDetected', {
+                port: det.detected_port,
+                source: det.source ?? 'local',
+              })
+            );
+            await onRefresh();
+          } else {
+            setRemediationFeedback(t('settings.proxyNotFound'));
+          }
+          break;
+        }
+        case 'probe_mirrors':
+          await handleProbeMirrors();
+          break;
+        case 'migrate_storage':
+          onNavigate?.('settings');
+          break;
+        case 'open_install_dir':
+          await ipc.openInstallDir();
+          break;
+        case 'open_wizard':
+          setDiagnosis(null);
+          break;
+        case 'export_diagnostics': {
+          const res = await ipc.exportDiagnostics();
+          setRemediationFeedback(t('settings.diagExported', { path: res.zip_path }));
+          break;
+        }
+        case 'retry_deploy':
+          await handleDeploy();
+          break;
+      }
+    } catch (e) {
+      setRemediationFeedback(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRemediationBusy(null);
     }
   };
 
@@ -182,20 +405,20 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
         setLocalPath(picked);
       }
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      await reportFailure(e);
     }
   };
 
   const handleImportLocal = async () => {
     if (!localPath.trim()) return;
     setImporting(true);
-    setErrorMsg(null);
+    setDiagnosis(null);
     try {
       await ipc.importLocalImage(tier, localPath.trim());
       await onRefresh();
       onComplete();
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      await reportFailure(e);
     } finally {
       setImporting(false);
     }
@@ -231,10 +454,14 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
         <h1 className="page-title">{t('wizard.title')}</h1>
       </div>
 
-      {errorMsg && (
-        <div className="notice-banner error" role="alert">
-          {errorMsg}
-        </div>
+      {diagnosis && diagnosisScope === 'top' && (
+        <DiagnosisCard
+          diagnosis={diagnosis}
+          busyAction={remediationBusy}
+          feedback={remediationFeedback}
+          onAction={handleRemediationAction}
+          onDismiss={() => setDiagnosis(null)}
+        />
       )}
 
       {/* Step 1: Doctor checks + Install location guide */}
@@ -314,11 +541,25 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
               <code className="cheat-code" style={{ margin: 0, flex: 1 }}>
                 {doctor.dism_command}
               </code>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={whpxBusy}
+                onClick={() => void handleEnableWhpx()}
+              >
+                <ShieldCheck size={13} />
+                <span>{t('wizard.enableWhpxBtn')}</span>
+              </button>
               <button type="button" className="btn btn-sm" onClick={handleCopyDism}>
                 {copiedDism ? <Check size={13} /> : <Copy size={13} />}
                 <span>{copiedDism ? t('wizard.copied') : t('wizard.copyCmd')}</span>
               </button>
             </div>
+            {whpxNotice && (
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 8 }}>
+                {whpxNotice}
+              </div>
+            )}
           </div>
         )}
 
@@ -475,6 +716,74 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
           {t('wizard.mirrorNote')}
         </div>
 
+        <div className="download-net-bar">
+          <div className="download-net-group">
+            <span className="download-net-label">{t('wizard.downloadNetLabel')}</span>
+            <div className="log-filters" role="group" aria-label={t('wizard.downloadNetLabel')}>
+              <button
+                type="button"
+                className={`log-filter-btn${!downloadUseProxy ? ' active' : ''}`}
+                aria-pressed={!downloadUseProxy}
+                disabled={deploying || mirrorBusy}
+                onClick={() => {
+                  setDownloadUseProxy(false);
+                  setDownloadRouteError(null);
+                }}
+              >
+                {t('wizard.downloadDirect')}
+              </button>
+              <button
+                type="button"
+                className={`log-filter-btn${downloadUseProxy ? ' active' : ''}`}
+                aria-pressed={downloadUseProxy}
+                disabled={deploying || mirrorBusy}
+                onClick={() => {
+                  setDownloadUseProxy(true);
+                  setDownloadRouteError(null);
+                }}
+              >
+                {t('wizard.downloadProxy')}
+              </button>
+            </div>
+          </div>
+
+          {downloadUseProxy ? (
+            <div className="download-net-group">
+              <span className="download-net-hint font-mono-code">127.0.0.1:</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                aria-label={t('settings.proxyPort')}
+                className="download-proxy-input font-mono-code"
+                value={downloadProxyPort}
+                disabled={deploying || mirrorBusy}
+                onChange={(e) => {
+                  setDownloadProxyPort(e.target.value);
+                  setDownloadRouteError(null);
+                }}
+                placeholder="7897"
+              />
+              <button
+                type="button"
+                className="btn btn-xs"
+                disabled={deploying || mirrorBusy || proxyDetectBusy}
+                onClick={() => void handleDetectDownloadProxy()}
+              >
+                {t('settings.detectProxyBtn')}
+              </button>
+            </div>
+          ) : (
+            <span className="download-net-hint">{t('wizard.downloadDirectHint')}</span>
+          )}
+        </div>
+
+        {downloadRouteError && (
+          <div className="field-error" role="alert" style={{ marginTop: -6, marginBottom: 12 }}>
+            {downloadRouteError}
+          </div>
+        )}
+
         {mirrors.length > 0 && (
           <div className="divider-list" style={{ marginBottom: 14 }}>
             {mirrors.map((m) => (
@@ -502,6 +811,18 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
           </div>
         )}
 
+        {diagnosis && diagnosisScope === 'step3' && (
+          <div style={{ marginBottom: 12 }}>
+            <DiagnosisCard
+              diagnosis={diagnosis}
+              busyAction={remediationBusy}
+              feedback={remediationFeedback}
+              onAction={handleRemediationAction}
+              onDismiss={() => setDiagnosis(null)}
+            />
+          </div>
+        )}
+
         <div className="btn-group">
           <button
             type="button"
@@ -511,6 +832,21 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
           >
             <Download size={15} />
             <span>{deploying ? t('wizard.deployProgress') : t('wizard.startDeploy')}</span>
+          </button>
+
+          <button
+            type="button"
+            className="btn"
+            onClick={() => {
+              if (!logsOpen && logEntries.length === 0) {
+                void handleLoadLastLog();
+              } else {
+                setLogsOpen((v) => !v);
+              }
+            }}
+          >
+            <Terminal size={14} />
+            <span>{logsOpen ? t('wizard.hideLogs') : t('wizard.showLogs')}</span>
           </button>
 
           {progress?.phase === 'done' && (
@@ -535,6 +871,7 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
                 {progress.total_bytes > 0 && progress.step_total == null
                   ? `${formatBytes(progress.downloaded_bytes)} / ${formatBytes(progress.total_bytes)} (${formatBps(progress.speed_bps)})`
                   : `${progressPct}%`}
+                {deploying && deployElapsedSecs > 0 ? ` · ${formatElapsed(deployElapsedSecs)}` : ''}
               </span>
             </div>
             <div className="hairline-track thick stacked">
@@ -546,6 +883,16 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
                 }}
               />
             </div>
+          </div>
+        )}
+
+        {logsOpen && (
+          <div style={{ marginTop: 14 }}>
+            <ProvisionLogPanel
+              entries={logEntries}
+              onReload={handleLoadLastLog}
+              reloading={logsReloading}
+            />
           </div>
         )}
 

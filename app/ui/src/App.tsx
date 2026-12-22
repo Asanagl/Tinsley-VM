@@ -211,6 +211,7 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
                     snapshot={snapshot}
                     onRefresh={refresh}
                     onComplete={handleWizardComplete}
+                    onNavigate={setPage}
                   />
                 </div>
               )}

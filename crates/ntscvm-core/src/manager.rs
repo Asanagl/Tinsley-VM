@@ -12,8 +12,8 @@ use tokio::time::sleep;
 
 use crate::agent_client::AgentClient;
 use crate::arch::{
-    AgentTransport, CoreError, CoreResult, DistroId, DownloadPhase, DownloadProgress, FwCfgPayload,
-    GUEST_NOVNC_WS_PORT, GUEST_SSH_PORT, GUEST_XRDP_PORT, HealthSnapshot, ImageTier,
+    AgentTransport, CoreError, CoreResult, DistroId, DownloadPhase, DownloadProgress, ExecRequest,
+    FwCfgPayload, GUEST_NOVNC_WS_PORT, GUEST_SSH_PORT, GUEST_XRDP_PORT, HealthSnapshot, ImageTier,
     PortForwardRule, Protocol, ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance,
     VmLifecycle, VmState, async_trait,
 };
@@ -22,16 +22,23 @@ use crate::config::{
     resolve_paths_with_config, save_config, upsert_port_forward, validate_bind_addr,
     validate_config,
 };
+use crate::diagnose::{
+    CacheCleanResult, FailureDiagnosis, HostProxyDetection, ProvisionLogChunk, classify_failure,
+    clear_download_cache, detect_local_host_proxy, strip_ansi_and_control,
+};
 use crate::doctor::run_doctor;
 use crate::downloader::{
-    ImageManifest, ImageStatusSnapshot, download_image, find_images_manifest_for_paths,
-    find_local_distro_image, get_image_status, import_local_image, is_real_sha256,
+    ImageManifest, ImageStatusSnapshot, download_image_with_proxy, find_images_manifest_for_paths,
+    find_local_tier_image, get_image_status, import_local_image, is_real_sha256,
 };
-use crate::events::{append_event, export_diagnostic_bundle};
+use crate::events::{append_event, export_diagnostic_bundle, read_tail_sanitized};
 use crate::job_object::{JobObject, guard_tokio_child};
 use crate::lock::InstanceLock;
 use crate::paths::{AppPaths, sanitize_instance_id};
-use crate::provisioner::{NoCloudSeedSpec, spawn_nocloud_seed_server};
+use crate::provisioner::{
+    EMBEDDED_AGENT_FILES, EMBEDDED_AGENT_REV, EMBEDDED_AGENT_SERVICE, NoCloudSeedSpec,
+    spawn_nocloud_seed_server,
+};
 use crate::qemu::{
     NoCloudBootConfig, QemuLaunchSpec, build_nocloud_qemu_args, build_qemu_args, check_disk_image,
     create_home_disk, create_local_qcow2_overlay, create_system_overlay,
@@ -59,6 +66,11 @@ pub struct CreateInstanceRequest<'a> {
     pub vcpus: u32,
     pub memory_mb: u32,
     pub manifest_path: Option<&'a Path>,
+    /// Explicit per-request override for using host proxy during image download & provisioning.
+    /// `None` inherits `VmConfig::download_use_proxy`.
+    pub use_download_proxy: Option<bool>,
+    /// Optional explicit localhost proxy port when `use_download_proxy` is enabled.
+    pub download_proxy_port: Option<u16>,
 }
 
 #[derive(Default)]
@@ -320,10 +332,26 @@ impl VmManager {
     pub async fn create_and_provision_instance<F>(
         &self,
         req: CreateInstanceRequest<'_>,
-        mut on_progress: F,
+        on_progress: F,
     ) -> CoreResult<VmInstance>
     where
         F: FnMut(DownloadProgress) + Send,
+    {
+        self.create_and_provision_instance_with_logs(req, on_progress, |_| {})
+            .await
+    }
+
+    /// Create and provision a new multi-distro instance while streaming live ANSI-stripped and
+    /// secret-redacted host/guest provisioning logs.
+    pub async fn create_and_provision_instance_with_logs<F, L>(
+        &self,
+        req: CreateInstanceRequest<'_>,
+        mut on_progress: F,
+        mut on_log: L,
+    ) -> CoreResult<VmInstance>
+    where
+        F: FnMut(DownloadProgress) + Send,
+        L: FnMut(ProvisionLogChunk) + Send,
     {
         if req.vcpus == 0 || req.vcpus > 64 || req.memory_mb < 512 || req.memory_mb > 131_072 {
             return Err(CoreError::ConfigError(format!(
@@ -388,7 +416,52 @@ impl VmManager {
             req.name.trim().to_string()
         };
 
-        let cloud_backing = download_image(&paths, cloud_entry, &mut on_progress).await?;
+        let effective_use_proxy = req.use_download_proxy.unwrap_or(cfg.download_use_proxy);
+        let effective_proxy_port = if effective_use_proxy {
+            req.download_proxy_port
+                .or(cfg.host_proxy_port)
+                .filter(|&p| p > 0)
+        } else {
+            None
+        };
+        if effective_use_proxy && effective_proxy_port.is_none() {
+            return Err(CoreError::ConfigError(
+                "proxy download mode is enabled, but no valid host proxy port (1..=65535) is configured"
+                    .into(),
+            ));
+        }
+
+        if req.use_download_proxy.is_some() || req.download_proxy_port.is_some() {
+            let _ = self.mutate_config(|cfg_mut| {
+                cfg_mut.download_use_proxy = effective_use_proxy;
+                if let Some(p) = effective_proxy_port {
+                    cfg_mut.host_proxy_port = Some(p);
+                }
+                Ok(())
+            });
+        }
+
+        let net_desc = match effective_proxy_port {
+            Some(p) => format!("proxy http://127.0.0.1:{p}"),
+            None => "direct (no proxy)".to_string(),
+        };
+        on_log(ProvisionLogChunk {
+            instance_id: instance_id.clone(),
+            source: "host".into(),
+            lines: vec![format!(
+                "Starting image fetch for {} ({}) via {net_desc}",
+                distro.display_name(),
+                display_name
+            )],
+        });
+        let cloud_backing =
+            download_image_with_proxy(&paths, cloud_entry, effective_proxy_port, &mut on_progress)
+                .await?;
+        on_log(ProvisionLogChunk {
+            instance_id: instance_id.clone(),
+            source: "host".into(),
+            lines: vec![format!("Verified cloud image: {}", cloud_backing.display())],
+        });
 
         let qemu_bin = paths.qemu_system_binary().ok_or_else(|| {
             CoreError::QemuProcessError("qemu-system-x86_64 binary not found".into())
@@ -404,15 +477,36 @@ impl VmManager {
         let serial_log = paths.instance_serial_log_file(&instance_id);
         let pid_file = paths.instance_qemu_pid_file(&instance_id);
 
-        struct FailedProvisionDirCleanup<'a>(&'a Path, bool);
+        struct FailedProvisionDirCleanup<'a> {
+            dir: &'a Path,
+            serial_log: &'a Path,
+            last_log_dest: PathBuf,
+            active: bool,
+        }
         impl Drop for FailedProvisionDirCleanup<'_> {
             fn drop(&mut self) {
-                if self.1 {
-                    let _ = fs::remove_dir_all(self.0);
+                if self.active {
+                    if self.serial_log.is_file()
+                        && let Ok(tail) = read_tail_sanitized(self.serial_log, 256 * 1024)
+                    {
+                        let cleaned = strip_ansi_and_control(&tail);
+                        if !cleaned.is_empty() {
+                            if let Some(parent) = self.last_log_dest.parent() {
+                                let _ = fs::create_dir_all(parent);
+                            }
+                            let _ = fs::write(&self.last_log_dest, cleaned);
+                        }
+                    }
+                    let _ = fs::remove_dir_all(self.dir);
                 }
             }
         }
-        let mut cleanup_guard = FailedProvisionDirCleanup(&inst_dir, true);
+        let mut cleanup_guard = FailedProvisionDirCleanup {
+            dir: &inst_dir,
+            serial_log: &serial_log,
+            last_log_dest: paths.last_provision_log_file(),
+            active: true,
+        };
 
         create_system_overlay(
             &qemu_img,
@@ -450,7 +544,7 @@ impl VmManager {
             toolkits: req.toolkits.clone(),
             ssh_public_keys: ssh_keys,
             rdp_password: secrets.rdp_password,
-            host_proxy_port: cfg.host_proxy_port,
+            host_proxy_port: effective_proxy_port,
         };
         let (seed_port, seed_token, mut progress_rx, shutdown_tx) =
             spawn_nocloud_seed_server(seed_spec).await?;
@@ -494,12 +588,36 @@ impl VmManager {
         };
 
         let mut saw_done = false;
+        let mut serial_offset: u64 = 0;
+        let mut cur_step: u8 = 0;
+        let mut cur_total: u8 = 6;
+        let mut last_activity_emit = Instant::now() - Duration::from_secs(5);
         let deadline = Instant::now() + NOCLOUD_PROVISION_TIMEOUT;
+        on_log(ProvisionLogChunk {
+            instance_id: instance_id.clone(),
+            source: "host".into(),
+            lines: vec![format!(
+                "QEMU NoCloud boot started (accel={}, vcpus={}, mem={}MB)",
+                active_accel.resolve(doctor.whpx_available).as_log_str(),
+                req.vcpus,
+                req.memory_mb
+            )],
+        });
         loop {
             while let Ok(evt) = progress_rx.try_recv() {
                 if evt.stage == "done" {
                     saw_done = true;
                 }
+                cur_step = evt.step;
+                cur_total = evt.total;
+                on_log(ProvisionLogChunk {
+                    instance_id: instance_id.clone(),
+                    source: "guest".into(),
+                    lines: vec![format!(
+                        "[step {}/{}] {}: {}",
+                        evt.step, evt.total, evt.stage, evt.message
+                    )],
+                });
                 on_progress(DownloadProgress {
                     tier,
                     distro: Some(distro),
@@ -516,11 +634,56 @@ impl VmManager {
                 });
             }
 
+            let new_serial_lines = read_new_serial_lines(&serial_log, &mut serial_offset, false);
+            if !new_serial_lines.is_empty() {
+                if last_activity_emit.elapsed() >= Duration::from_millis(800)
+                    && let Some(activity) = extract_live_provision_activity(&new_serial_lines)
+                {
+                    last_activity_emit = Instant::now();
+                    on_progress(DownloadProgress {
+                        tier,
+                        distro: Some(distro),
+                        mirror_name: distro.display_name().into(),
+                        downloaded_bytes: cur_step as u64,
+                        total_bytes: cur_total as u64,
+                        speed_bps: 0,
+                        phase: DownloadPhase::Provisioning,
+                        step_index: Some(cur_step),
+                        step_total: Some(cur_total),
+                        stage_message: Some(activity),
+                        sha256: None,
+                        error: None,
+                    });
+                }
+                on_log(ProvisionLogChunk {
+                    instance_id: instance_id.clone(),
+                    source: "serial".into(),
+                    lines: new_serial_lines,
+                });
+            }
+
             if let Ok(Some(status)) = child.try_wait() {
                 while let Ok(evt) = progress_rx.try_recv() {
                     if evt.stage == "done" {
                         saw_done = true;
                     }
+                    on_log(ProvisionLogChunk {
+                        instance_id: instance_id.clone(),
+                        source: "guest".into(),
+                        lines: vec![format!(
+                            "[step {}/{}] {}: {}",
+                            evt.step, evt.total, evt.stage, evt.message
+                        )],
+                    });
+                }
+                let final_serial_lines =
+                    read_new_serial_lines(&serial_log, &mut serial_offset, true);
+                if !final_serial_lines.is_empty() {
+                    on_log(ProvisionLogChunk {
+                        instance_id: instance_id.clone(),
+                        source: "serial".into(),
+                        lines: final_serial_lines,
+                    });
                 }
                 let _ = shutdown_tx.send(());
                 let _ = fs::remove_file(&pid_file);
@@ -532,7 +695,7 @@ impl VmManager {
                 if !saw_done {
                     return Err(CoreError::QemuProcessError(format!(
                         "cloud provisioning did not complete (`done` event not received; check {})",
-                        serial_log.display()
+                        paths.last_provision_log_file().display()
                     )));
                 }
                 break;
@@ -593,7 +756,13 @@ impl VmManager {
         let rt_path = paths.instance_runtime_state_file(&instance_id);
         atomic_write_json(&rt_path, &rt)?;
         restrict_file_to_current_user(&rt_path);
-        cleanup_guard.1 = false;
+        cleanup_guard.active = false;
+        let _ = fs::remove_file(paths.last_provision_log_file());
+        on_log(ProvisionLogChunk {
+            instance_id: instance_id.clone(),
+            source: "host".into(),
+            lines: vec![format!("Instance `{instance_id}` provisioned and ready")],
+        });
 
         on_progress(DownloadProgress {
             tier,
@@ -613,12 +782,73 @@ impl VmManager {
         Ok(instance)
     }
 
+    /// Read the sanitized tail lines of the active instance's `serial.log`, preferring
+    /// `logs/last-provision-failure.log` when a recent provisioning attempt failed.
+    pub fn tail_instance_serial_log(&self, max_lines: usize) -> CoreResult<Vec<String>> {
+        let cfg = self.load_config()?;
+        let paths = self.effective_paths_for(&cfg);
+        let inst = self.resolve_active_instance(&cfg);
+        let inst_serial = paths.instance_serial_log_file(&inst.id);
+        let last_fail = paths.last_provision_log_file();
+        let target = if last_fail.is_file() {
+            let prefer_fail = if inst_serial.is_file() {
+                let fail_mtime = fs::metadata(&last_fail).and_then(|m| m.modified()).ok();
+                let serial_mtime = fs::metadata(&inst_serial).and_then(|m| m.modified()).ok();
+                fail_mtime >= serial_mtime
+            } else {
+                true
+            };
+            if prefer_fail { last_fail } else { inst_serial }
+        } else if inst_serial.is_file() {
+            inst_serial
+        } else if paths.serial_log_file().is_file() {
+            paths.serial_log_file()
+        } else {
+            return Ok(Vec::new());
+        };
+        let raw = read_tail_sanitized(&target, 256 * 1024)?;
+        let cleaned = strip_ansi_and_control(&raw);
+        let lines: Vec<String> = cleaned.lines().map(ToOwned::to_owned).collect();
+        let cap = max_lines.clamp(1, 2000);
+        let start = lines.len().saturating_sub(cap);
+        Ok(lines[start..].to_vec())
+    }
+
+    /// Classify a failure message together with recent sanitized serial/provisioning logs and
+    /// host doctor checks into an actionable structured diagnosis.
+    pub fn diagnose_failure(&self, error_msg: &str) -> FailureDiagnosis {
+        let tail_lines = self.tail_instance_serial_log(80).unwrap_or_default();
+        let tail_text = if tail_lines.is_empty() {
+            None
+        } else {
+            Some(tail_lines.join("\n"))
+        };
+        let doctor = self.doctor().ok();
+        classify_failure(error_msg, tail_text.as_deref(), doctor.as_ref())
+    }
+
+    /// Clean temporary/partial download artifacts while preserving verified images and VM disks.
+    pub fn clear_download_cache(&self) -> CoreResult<CacheCleanResult> {
+        let paths = self.effective_paths()?;
+        clear_download_cache(&paths)
+    }
+
+    /// Probe Windows system proxy, environment variables, and common localhost proxy ports.
+    pub fn detect_host_proxy(&self) -> HostProxyDetection {
+        detect_local_host_proxy()
+    }
+
     pub fn read_runtime_state_with(
         &self,
         cfg: &VmConfig,
         paths: &AppPaths,
     ) -> CoreResult<RuntimeState> {
         let inst = self.resolve_active_instance(cfg);
+        let uninitialized_default = inst.legacy_prebuilt
+            && cfg.instances.is_empty()
+            && !cfg.setup_completed
+            && find_local_tier_image(paths, inst.tier).is_none();
+
         let file = paths.instance_runtime_state_file(&inst.id);
         let legacy_file = paths.runtime_state_file();
         let target_file = if file.is_file() {
@@ -626,17 +856,16 @@ impl VmManager {
         } else if inst.id == "default" && legacy_file.is_file() {
             legacy_file
         } else {
-            let local_img = find_local_distro_image(
-                paths,
-                inst.distro,
-                if inst.legacy_prebuilt {
-                    Some(inst.tier)
-                } else {
-                    None
-                },
-            );
-            let initial_state = if local_img.is_some() && (inst.provisioned || inst.legacy_prebuilt)
-            {
+            let bootable = if uninitialized_default {
+                false
+            } else if inst.legacy_prebuilt {
+                find_local_tier_image(paths, inst.tier).is_some()
+            } else {
+                inst.provisioned
+                    && (paths.instance_system_disk(&inst.id).is_file()
+                        || paths.instance_provisioned_base_disk(&inst.id).is_file())
+            };
+            let initial_state = if bootable {
                 VmState::Stopped
             } else {
                 VmState::Uninitialized
@@ -653,7 +882,17 @@ impl VmManager {
         let raw = fs::read_to_string(&target_file)?;
         let mut rt: RuntimeState = serde_json::from_str(&raw)?;
         if rt.instance_id.is_empty() {
-            rt.instance_id = inst.id;
+            rt.instance_id = inst.id.clone();
+        }
+        if uninitialized_default && !rt.state.is_active() {
+            return Ok(RuntimeState {
+                state: VmState::Uninitialized,
+                instance_id: inst.id,
+                distro: inst.distro,
+                tier: inst.tier,
+                accel: cfg.accel,
+                ..Default::default()
+            });
         }
         Ok(rt)
     }
@@ -873,23 +1112,18 @@ impl VmManager {
                         } else {
                             cfg.instances.iter().find(|i| i.id == dir_name)
                         };
-                        let (distro, prebuilt_tier) = matched_inst
-                            .map(|i| {
-                                (
-                                    i.distro,
-                                    if i.legacy_prebuilt {
-                                        Some(i.tier)
-                                    } else {
-                                        None
-                                    },
-                                )
+                        let prebuilt_tier = match matched_inst {
+                            Some(i) if i.legacy_prebuilt => Some(i.tier),
+                            Some(_) => None,
+                            None => Some(cfg.tier),
+                        };
+                        prebuilt_tier
+                            .and_then(|t| find_local_tier_image(&migrated, t))
+                            .and_then(|p| {
+                                p.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .map(ToOwned::to_owned)
                             })
-                            .unwrap_or((DistroId::Debian13, Some(cfg.tier)));
-                        find_local_distro_image(&migrated, distro, prebuilt_tier).and_then(|p| {
-                            p.file_name()
-                                .and_then(|s| s.to_str())
-                                .map(ToOwned::to_owned)
-                        })
                     });
 
                 if let Some(fname_owned) = backing_fname {
@@ -939,6 +1173,22 @@ impl VmManager {
         &self,
         tier: ImageTier,
         manifest_path: Option<&Path>,
+        on_progress: F,
+    ) -> CoreResult<ImageStatusSnapshot>
+    where
+        F: FnMut(crate::arch::DownloadProgress) + Send,
+    {
+        self.fetch_image_with_proxy(tier, manifest_path, None, None, on_progress)
+            .await
+    }
+
+    /// Download an image tier with explicit direct/proxy selection.
+    pub async fn fetch_image_with_proxy<F>(
+        &self,
+        tier: ImageTier,
+        manifest_path: Option<&Path>,
+        use_proxy: Option<bool>,
+        proxy_port: Option<u16>,
         mut on_progress: F,
     ) -> CoreResult<ImageStatusSnapshot>
     where
@@ -948,6 +1198,19 @@ impl VmManager {
         let _inst_guard = self.acquire_transient_lock()?;
 
         let cfg = self.load_config()?;
+        let effective_use_proxy = use_proxy.unwrap_or(cfg.download_use_proxy);
+        let effective_proxy_port = if effective_use_proxy {
+            proxy_port.or(cfg.host_proxy_port).filter(|&p| p > 0)
+        } else {
+            None
+        };
+        if effective_use_proxy && effective_proxy_port.is_none() {
+            return Err(CoreError::ConfigError(
+                "proxy download mode is enabled, but no valid host proxy port (1..=65535) is configured"
+                    .into(),
+            ));
+        }
+
         let paths = resolve_paths_with_config(&self.base_paths, &cfg);
         let manifest_file = manifest_path
             .map(PathBuf::from)
@@ -971,14 +1234,23 @@ impl VmManager {
                         "backing image `{backing_filename}` not found in manifest"
                     ))
                 })?;
-            download_image(&paths, backing_entry, &mut on_progress).await?;
+            download_image_with_proxy(
+                &paths,
+                backing_entry,
+                effective_proxy_port,
+                &mut on_progress,
+            )
+            .await?;
         } else if tier == ImageTier::Desktop
             && let Some(base_entry) = manifest.find_tier(ImageTier::Base)
         {
-            download_image(&paths, base_entry, &mut on_progress).await?;
+            download_image_with_proxy(&paths, base_entry, effective_proxy_port, &mut on_progress)
+                .await?;
         }
 
-        let downloaded_path = download_image(&paths, entry, &mut on_progress).await?;
+        let downloaded_path =
+            download_image_with_proxy(&paths, entry, effective_proxy_port, &mut on_progress)
+                .await?;
 
         let mut returned_tier = cfg.tier;
         if let Some(qemu_img) = paths.qemu_img_binary()
@@ -1342,30 +1614,45 @@ impl VmManager {
             .qemu_img_binary()
             .ok_or_else(|| CoreError::DiskImageError("qemu-img binary not found".into()))?;
 
-        let backing_image = find_local_distro_image(
-            &paths,
-            inst.distro,
-            if inst.legacy_prebuilt {
-                Some(inst.tier)
-            } else {
-                None
-            },
-        )
-        .ok_or_else(|| {
-            CoreError::DiskImageError(format!(
-                "no local `{}` qcow2 image found in {}; run setup or `ntscvm image fetch` first",
-                inst.distro,
-                paths.images_dir().display()
-            ))
-        })?;
-
         let sys_disk = paths.instance_system_disk(&inst.id);
+        let prov_base = paths.instance_provisioned_base_disk(&inst.id);
         let home_disk = paths.instance_home_disk(&inst.id);
         let pid_file = paths.instance_qemu_pid_file(&inst.id);
         let serial_log = paths.instance_serial_log_file(&inst.id);
 
-        if !sys_disk.is_file() {
-            create_system_overlay(&qemu_img, &backing_image, &sys_disk, cfg.system_disk_gb)?;
+        if inst.legacy_prebuilt {
+            let backing_image = find_local_tier_image(&paths, inst.tier).ok_or_else(|| {
+                CoreError::DiskImageError(format!(
+                    "unprovisioned raw cloud image cannot be booted directly; no prebuilt `{}` image found in {} — open Deploy Wizard to create and provision an instance",
+                    inst.tier,
+                    paths.images_dir().display()
+                ))
+            })?;
+            if !sys_disk.is_file() {
+                create_system_overlay(&qemu_img, &backing_image, &sys_disk, cfg.system_disk_gb)?;
+            }
+        } else {
+            if !inst.provisioned {
+                return Err(CoreError::DiskImageError(format!(
+                    "unprovisioned instance `{}`; recreate it in Deploy Wizard",
+                    inst.id
+                )));
+            }
+            if !sys_disk.is_file() {
+                if prov_base.is_file() {
+                    create_local_qcow2_overlay(
+                        &qemu_img,
+                        "provisioned-base.qcow2",
+                        &sys_disk,
+                        cfg.system_disk_gb,
+                    )?;
+                } else {
+                    return Err(CoreError::DiskImageError(format!(
+                        "provisioned system disk missing for instance `{}`; recreate it in Deploy Wizard",
+                        inst.id
+                    )));
+                }
+            }
         }
         if !home_disk.is_file() {
             create_home_disk(&qemu_img, &home_disk, cfg.home_disk_gb, false)?;
@@ -1582,6 +1869,7 @@ impl VmManager {
             if let Ok(hz) = agent.healthz().await
                 && hz.ready
             {
+                self.sync_embedded_agent_if_outdated(&agent).await;
                 {
                     let mut session = self.session.lock().await;
                     session.child = Some(child);
@@ -1599,7 +1887,7 @@ impl VmManager {
                 );
                 return Ok(starting_state);
             }
-            sleep(Duration::from_millis(500)).await;
+            sleep(Duration::from_millis(200)).await;
         }
 
         // Timed out waiting for guest agent: terminate QEMU cleanly so no zombie holds disk locks!
@@ -1613,6 +1901,80 @@ impl VmManager {
         let msg = "VM booted but ntscvm-agent did not become ready within 60s".to_string();
         self.record_boot_failure(&paths, &mut starting_state, msg.clone());
         Err(CoreError::QemuProcessError(msg))
+    }
+
+    /// Hot-sync the embedded guest agent files into an already-provisioned VM when the host
+    /// app carries a newer `EMBEDDED_AGENT_REV`. No-ops in ~15ms once synced.
+    async fn sync_embedded_agent_if_outdated(&self, agent: &AgentClient) {
+        let rev_check = agent
+            .exec(&ExecRequest {
+                command: "cat /var/lib/ntscvm/agent-rev 2>/dev/null || true".into(),
+                cwd: None,
+                timeout_sec: Some(5),
+            })
+            .await;
+        let Ok(rev_res) = rev_check else {
+            return;
+        };
+        if rev_res.stdout.trim() == EMBEDDED_AGENT_REV {
+            return;
+        }
+
+        let mut files_map = serde_json::Map::new();
+        for (name, content) in EMBEDDED_AGENT_FILES {
+            files_map.insert(
+                (*name).to_string(),
+                serde_json::Value::String((*content).to_string()),
+            );
+        }
+        let bundle = serde_json::json!({
+            "rev": EMBEDDED_AGENT_REV,
+            "service": EMBEDDED_AGENT_SERVICE,
+            "files": files_map,
+        });
+        let Ok(payload) = serde_json::to_vec(&bundle) else {
+            return;
+        };
+        if agent
+            .upload_file(".ntscvm-agent-sync.json", payload)
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let apply_cmd = r#"sudo python3 -c "import json,os,pathlib; p=pathlib.Path('/home/ntsc/.ntscvm-agent-sync.json'); d=json.loads(p.read_text(encoding='utf-8')); root=pathlib.Path('/opt/ntscvm-agent/ntscvm_agent'); root.mkdir(parents=True,exist_ok=True); [root.joinpath(k).write_text(v,encoding='utf-8') for k,v in d['files'].items()]; pathlib.Path('/etc/systemd/system/ntscvm-agent.service').write_text(d['service'],encoding='utf-8'); pathlib.Path('/var/lib/ntscvm').mkdir(parents=True,exist_ok=True); pathlib.Path('/var/lib/ntscvm/agent-rev').write_text(d['rev']+'\n',encoding='utf-8'); p.unlink(missing_ok=True)" && sudo systemctl daemon-reload && (sudo systemd-run --unit=ntscvm-agent-sync-reload --no-block sh -c 'sleep 0.3; systemctl restart ntscvm-agent.service' >/dev/null 2>&1 || sudo nohup sh -c 'sleep 0.3; systemctl restart ntscvm-agent.service' >/dev/null 2>&1 &)"#;
+        let Ok(apply_res) = agent
+            .exec(&ExecRequest {
+                command: apply_cmd.into(),
+                cwd: None,
+                timeout_sec: Some(15),
+            })
+            .await
+        else {
+            return;
+        };
+        if apply_res.exit_code != 0 {
+            return;
+        }
+
+        sleep(Duration::from_millis(700)).await;
+        let reload_deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < reload_deadline {
+            if let Ok(hz) = agent.healthz().await
+                && hz.ready
+            {
+                let _ = append_event(
+                    &self.base_paths,
+                    "info",
+                    "vm",
+                    "Hot-synced embedded guest agent to latest revision",
+                    serde_json::json!({ "rev": EMBEDDED_AGENT_REV }),
+                );
+                return;
+            }
+            sleep(Duration::from_millis(200)).await;
+        }
     }
 
     fn record_boot_failure(&self, paths: &AppPaths, rt: &mut RuntimeState, msg: String) {
@@ -1859,14 +2221,13 @@ impl VmLifecycle for VmManager {
         let prov_base = paths.instance_provisioned_base_disk(&inst.id);
 
         if inst.legacy_prebuilt {
-            let backing_image = find_local_distro_image(&paths, inst.distro, Some(target_tier))
-                .ok_or_else(|| {
-                    CoreError::DiskImageError(format!(
-                        "backing image for `{}` tier `{target_tier}` not found in {}",
-                        inst.distro,
-                        paths.images_dir().display()
-                    ))
-                })?;
+            let backing_image = find_local_tier_image(&paths, target_tier).ok_or_else(|| {
+                CoreError::DiskImageError(format!(
+                    "prebuilt backing image for `{}` tier `{target_tier}` not found in {}",
+                    inst.distro,
+                    paths.images_dir().display()
+                ))
+            })?;
             rt.state = VmState::Resetting;
             self.persist_runtime_state(&paths, &rt)?;
             match mode {
@@ -1986,7 +2347,17 @@ fn is_pid_alive(pid: u32) -> bool {
     is_qemu
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> bool {
+    let cmdline_path = format!("/proc/{pid}/cmdline");
+    let Ok(bytes) = fs::read(cmdline_path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+    text.contains("qemu-system-x86_64")
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn is_pid_alive(_pid: u32) -> bool {
     false
 }
@@ -2015,8 +2386,116 @@ fn terminate_pid(pid: u32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn terminate_pid(pid: u32) {
+    if is_pid_alive(pid) {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn terminate_pid(_pid: u32) {}
+
+/// Incrementally read newly appended lines from `serial.log`, scrubbing ANSI escape codes and
+/// secrets. Buffers trailing incomplete lines until a newline arrives unless `flush_partial` is
+/// set (e.g. after QEMU exits).
+fn read_new_serial_lines(path: &Path, offset: &mut u64, flush_partial: bool) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    let len = meta.len();
+    if len < *offset {
+        *offset = 0;
+    }
+    if len <= *offset {
+        return Vec::new();
+    }
+
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+
+    const MAX_CHUNK: usize = 64 * 1024;
+    let to_read = ((len - *offset) as usize).min(MAX_CHUNK);
+    let mut buf = vec![0u8; to_read];
+    let Ok(n) = file.read(&mut buf) else {
+        return Vec::new();
+    };
+    if n == 0 {
+        return Vec::new();
+    }
+    buf.truncate(n);
+
+    let consume_len = if flush_partial || n == MAX_CHUNK {
+        n
+    } else if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+        last_nl + 1
+    } else {
+        return Vec::new();
+    };
+
+    *offset = offset.saturating_add(consume_len as u64);
+    let text = String::from_utf8_lossy(&buf[..consume_len]);
+    let cleaned = strip_ansi_and_control(&text);
+    cleaned.lines().map(ToOwned::to_owned).collect()
+}
+
+/// Extract the latest concise APT/dpkg/DNF package activity line from guest serial output
+/// so the provisioning progress bar reflects live download/unpack movement.
+fn extract_live_provision_activity(lines: &[String]) -> Option<String> {
+    for raw in lines.iter().rev() {
+        let line = raw.trim();
+        let body = if let Some((_, rhs)) = line.split_once("cloud-init[") {
+            rhs.split_once("]:")
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or(line)
+        } else {
+            line
+        };
+        if let Some(rest) = body.strip_prefix("Get:") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 4 {
+                let idx = parts[0];
+                let pkg =
+                    if parts.len() >= 5 && matches!(parts[3], "amd64" | "all" | "i386" | "arm64") {
+                        parts[4]
+                    } else {
+                        parts[3]
+                    };
+                if let Some(bracket_start) = body.rfind('[') {
+                    let size_part = &body[bracket_start..];
+                    return Some(format!("Downloading #{idx}: {pkg} {size_part}"));
+                }
+                return Some(format!("Downloading #{idx}: {pkg}"));
+            }
+        }
+        if let Some(rest) = body.strip_prefix("Unpacking ") {
+            let pkg = rest.split_whitespace().next().unwrap_or(rest);
+            return Some(format!("Unpacking {pkg}"));
+        }
+        if let Some(rest) = body.strip_prefix("Setting up ") {
+            let pkg = rest.split_whitespace().next().unwrap_or(rest);
+            return Some(format!("Configuring {pkg}"));
+        }
+        if let Some(rest) = body.strip_prefix("Fetched ") {
+            return Some(format!("Fetched {rest}"));
+        }
+        if let Some((_, rhs)) = body.split_once("Installing       :") {
+            let pkg = rhs.split_whitespace().next().unwrap_or(rhs.trim());
+            if !pkg.is_empty() {
+                return Some(format!("Installing {pkg}"));
+            }
+        }
+    }
+    None
+}
 
 #[cfg(test)]
 mod tests {
@@ -2146,5 +2625,101 @@ mod tests {
         let c3 = mgr.cached_agent_client_for(17701, "tok-b").await.unwrap();
         assert_eq!(c3.agent_port(), 17701);
         assert_eq!(c3.token(), "tok-b");
+    }
+
+    #[test]
+    fn read_new_serial_lines_buffers_partial_lines_and_scrubs_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let serial = dir.path().join("serial.log");
+        fs::write(
+            &serial,
+            b"\x1b[32m[ OK ]\x1b[0m cloud-init start\nBearer secret_tok_98765",
+        )
+        .unwrap();
+
+        let mut offset = 0u64;
+        let first = read_new_serial_lines(&serial, &mut offset, false);
+        assert_eq!(first, vec!["[ OK ] cloud-init start".to_string()]);
+
+        // Incomplete trailing line waits until flushed or terminated by newline.
+        let second = read_new_serial_lines(&serial, &mut offset, false);
+        assert!(second.is_empty());
+
+        let flushed = read_new_serial_lines(&serial, &mut offset, true);
+        assert_eq!(flushed, vec!["Bearer [REDACTED]".to_string()]);
+    }
+
+    #[test]
+    fn tail_instance_serial_log_and_diagnose_failure_use_last_provision_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        paths.ensure_dirs().unwrap();
+        fs::write(
+            paths.last_provision_log_file(),
+            "line 1\ncloud-init failed with mirror timeout\n",
+        )
+        .unwrap();
+
+        let mgr = VmManager::new(paths);
+        let tail = mgr.tail_instance_serial_log(20).unwrap();
+        assert_eq!(tail.len(), 2);
+        assert!(tail[1].contains("cloud-init failed"));
+
+        let diag = mgr.diagnose_failure("NoCloud provisioning timed out after 20 minutes");
+        assert_eq!(diag.code, "provision_timeout");
+        assert!(
+            diag.detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("cloud-init failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_cloud_image_alone_keeps_unprovisioned_default_uninitialized() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        paths.ensure_dirs().unwrap();
+        fs::write(
+            paths.images_dir().join("debian13-cloud-amd64.qcow2"),
+            b"raw-cloud",
+        )
+        .unwrap();
+
+        let mgr = VmManager::new(paths.clone());
+        let rt = mgr.status().await.unwrap();
+        assert_eq!(rt.state, VmState::Uninitialized);
+
+        let stale = RuntimeState {
+            state: VmState::Error,
+            instance_id: "default".into(),
+            error_message: Some(
+                "VM booted but ntscvm-agent did not become ready within 60s".into(),
+            ),
+            ..Default::default()
+        };
+        fs::create_dir_all(paths.instance_vm_dir("default")).unwrap();
+        atomic_write_json(&paths.instance_runtime_state_file("default"), &stale).unwrap();
+        let rt2 = mgr.status().await.unwrap();
+        assert_eq!(rt2.state, VmState::Uninitialized);
+    }
+
+    #[test]
+    fn extract_live_provision_activity_parses_apt_and_dpkg_lines() {
+        let apt_lines = vec![
+            "[ 12.1] cloud-init[584]: Get:147 https://mirrors.ustc.edu.cn/debian trixie/main amd64 libgtk-3-0t64 amd64 3.24.49-3 [2769 kB]".to_string(),
+        ];
+        assert_eq!(
+            extract_live_provision_activity(&apt_lines).as_deref(),
+            Some("Downloading #147: libgtk-3-0t64 [2769 kB]")
+        );
+        let dpkg_lines = vec![
+            "[ 45.2] cloud-init[584]: Unpacking wireshark (4.4.0-1) ...".to_string(),
+            "[ 46.0] cloud-init[584]: Setting up wireshark (4.4.0-1) ...".to_string(),
+        ];
+        assert_eq!(
+            extract_live_provision_activity(&dpkg_lines).as_deref(),
+            Some("Configuring wireshark")
+        );
     }
 }

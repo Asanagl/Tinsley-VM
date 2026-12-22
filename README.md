@@ -14,7 +14,10 @@
 
 ---
 
-## 核心特性（v0.1.3）
+## 核心特性（v0.2.0）
+
+- **实时装机日志、结构化排障与一键修复（v0.2.0）**：部署向导与设置页内嵌实时 `Host / Guest / Serial` 装机与串口日志面板（自动剥离 ANSI 控制符并脱敏敏感凭据），失败时自动留存 `last-provision-failure.log` 并通过诊断卡片识别 6 类常见故障（WHPX 未开启、磁盘空间不足、QEMU 被 SAC/安全软件拦截、装机超时、镜像源超时等），支持管理员一键开启 WHPX、自动探测宿主机代理、安全清理下载临时缓存（保留已校验镜像与虚拟机磁盘）与一键导出脱敏诊断包。
+- **官方自动更新与端到端 CI / 代码签名流水线（v0.2.0）**：集成 `tauri-plugin-updater` 官方更新通道（支持 GitHub Releases 签名 `latest.json` 检查与静默安装），新增 Linux KVM 五发行版自动装机与 Windows TCG 冒烟工作流（`.github/workflows/e2e-provision.yml`），发布流水线支持 Azure Trusted Signing / SignPath / PFX 代码签名与更新包签名（详见 [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)）。
 
 - **全栈性能优化与 GPU 合成微动效（v0.1.3）**：前端采用 `React.lazy` 按需拆分 `xterm.js`、`noVNC` 与 7 个子页（首屏 JS 体积从 `717,406 B` 降至 `366,894 B`，降幅 **48.86%**）并保留已访问面板实例状态；引入页面可见性与操作态自适应轮询（`1500/2000/5000/8000 ms`）及侧栏遥测零重绘隔离；全界面改用 GPU `scaleX` 进度条与 120–160ms 合成动效并完整支持 `prefers-reduced-motion`；Rust/Tauri 层引入配置指纹缓存、HTTP 连接池复用与并行健康采样，Guest Agent `/proc` 扫描启用 inode 集合缓存，降低后台轮询延迟与 CPU 占用。
 - **五大发行版自动装机与多实例管理**：支持 `Debian 13`、`Ubuntu 24.04 LTS`、`CentOS Stream 9`、`Fedora Cloud 42` 与 `Kali Linux`，基于官方校验文件（SHA-256 / SHA-512）校验拉取或离线导入 `.qcow2` / `.tar.xz`，通过本地 NoCloud HTTP 种子服务自动注入 Guest Agent 与工具包；每实例独立 `vm/<id>/system.qcow2` 与 `home.qcow2` 磁盘，支持侧栏下拉一键切换与删除，同时向下兼容 `v0.1.0`/`v0.1.1` 旧版单实例目录布局。
@@ -45,7 +48,7 @@
 
 ---
 
-## 安装方式（v0.1.3）
+## 安装方式（v0.2.0）
 
 > **安装位置建议（推荐 C 盘）**
 > 建议将程序本体安装在 **C 盘（系统盘）默认用户目录**，以保证 Windows 用户配置 NTFS ACL 权限边界清晰、避免外接或非固定盘符断开导致路径失效，同时降低 WHPX/Hyper-V 路径解析与安全策略冲突。若系统盘空间紧张，可在程序安装于 C 盘后，于「设置 → 存储位置与盘符」中仅将大体积 `.qcow2` 磁盘迁移至 D/E 盘。
@@ -54,9 +57,9 @@
 
 | 分发形态 | 文件名 | 适用场景与数据目录 |
 | :--- | :--- | :--- |
-| **NSIS 安装包（推荐）** | `NtscVM-Cage_0.1.3_x64-setup.exe` | 按当前用户安装，无需管理员权限；数据存储于 `%USERPROFILE%\.ntscvm-cage\` |
-| **Portable 便携版** | `NtscVM-Cage_v0.1.3_x64-portable.zip` | 解压即用；默认使用 `%USERPROFILE%\.ntscvm-cage\`，运行 `Launch-Portable-LocalData.cmd` 可隔离至同目录 `data\` |
-| **MSIX 应用包** | `NtscVM-Cage_0.1.3_x64.msix` | Windows 10/11 包分发测试（附带应用执行别名 `ntscvm.exe`；自签名安装说明见 [packaging/msix/README-MSIX-PUBLISH.md](packaging/msix/README-MSIX-PUBLISH.md)） |
+| **NSIS 安装包（推荐）** | `NtscVM-Cage_0.2.0_x64-setup.exe` | 按当前用户安装，无需管理员权限；数据存储于 `%USERPROFILE%\.ntscvm-cage\` |
+| **Portable 便携版** | `NtscVM-Cage_v0.2.0_x64-portable.zip` | 解压即用；默认使用 `%USERPROFILE%\.ntscvm-cage\`，运行 `Launch-Portable-LocalData.cmd` 可隔离至同目录 `data\` |
+| **MSIX 应用包** | `NtscVM-Cage_0.2.0_x64.msix` | Windows 10/11 包分发测试（附带应用执行别名 `ntscvm.exe`；自签名安装说明见 [packaging/msix/README-MSIX-PUBLISH.md](packaging/msix/README-MSIX-PUBLISH.md)） |
 
 ---
 
@@ -86,6 +89,10 @@ ntscvm port add --protocol tcp --bind 127.0.0.1 --host 8080 --guest 80 --name ht
 ntscvm port toggle <id> --enabled false
 ntscvm port ls
 ntscvm ssh
+ntscvm diagnose --json
+ntscvm logs --lines 120
+ntscvm cache clean
+ntscvm proxy detect
 ntscvm diag -o ntscvm-diag.zip
 ```
 
@@ -117,8 +124,8 @@ pnpm --dir app/ui build
 # 5. 构建 Release CLI + Tauri NSIS 安装包 + Portable / MSIX 产物
 cargo build --release -p ntscvm-cli
 node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis
-cargo xtask package-portable --version 0.1.3
-cargo xtask package-msix --version 0.1.3.0 --self-sign-dev
+cargo xtask package-portable --version 0.2.0
+cargo xtask package-msix --version 0.2.0.0 --self-sign-dev
 cargo xtask package-qemu-runtime
 ```
 
@@ -134,6 +141,7 @@ cargo xtask package-qemu-runtime
 - 跨层契约与接口规范：[docs/architecture-contracts.md](docs/architecture-contracts.md)
 - 代码审查规范：[docs/CODE_REVIEW_GUIDELINES.md](docs/CODE_REVIEW_GUIDELINES.md)
 - `v0.1.0` 安全与代码审计归档：[docs/audits/CODE_REVIEW_v0.1.0.md](docs/audits/CODE_REVIEW_v0.1.0.md)
+- 代码签名与自动更新配置指南：[docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)
 - MSIX 签名与商店发布指南：[packaging/msix/README-MSIX-PUBLISH.md](packaging/msix/README-MSIX-PUBLISH.md)
 - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
 - 安全漏洞上报政策：[SECURITY.md](SECURITY.md)

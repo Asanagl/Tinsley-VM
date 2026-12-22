@@ -11,6 +11,7 @@ from typing import Awaitable, Callable
 
 from .apt_mirror import select_fastest_mirror
 from .config import RuntimeConfig
+from .desktop import generate_vnc_passwd_bytes
 from .files import chown_ntsc
 from .proxy import apply_proxy
 
@@ -187,19 +188,12 @@ async def configure_desktop_credentials(
         )
         await proc.communicate(f"ntsc:{cfg.rdp_password}\n".encode("utf-8"))
 
-    if cfg.vnc_password and not _has_control_newline(cfg.vnc_password) and shutil.which("vncpasswd"):
+    if cfg.vnc_password and not _has_control_newline(cfg.vnc_password):
         vnc_dir = cfg.home_root / ".vnc"
         vnc_dir.mkdir(parents=True, exist_ok=True)
         passwd_path = vnc_dir / "passwd"
-        proc = await asyncio.create_subprocess_exec(
-            "vncpasswd",
-            "-f",
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        out, _ = await proc.communicate(f"{cfg.vnc_password}\n".encode("utf-8"))
-        if proc.returncode == 0 and out:
+        out = await generate_vnc_passwd_bytes(cfg.vnc_password)
+        if out:
             passwd_path.write_bytes(out)
             os.chmod(passwd_path, 0o600)
             chown_ntsc(vnc_dir, recursive=True)
@@ -233,7 +227,15 @@ async def bootstrap_guest(
 ) -> None:
     """Execute idempotent startup provisioning steps."""
     await ensure_home_disk(cfg, run_cmd=run_cmd)
-    await ensure_root_resized(run_cmd=run_cmd)
+    resize_marker = cfg.state_dir / "root-resized.done"
+    if not (os.name == "posix" and run_cmd is default_run_cmd and resize_marker.exists()):
+        await ensure_root_resized(run_cmd=run_cmd)
+        if os.name == "posix" and run_cmd is default_run_cmd:
+            try:
+                cfg.state_dir.mkdir(parents=True, exist_ok=True)
+                resize_marker.write_text("done\n", encoding="utf-8")
+            except OSError:
+                pass
     configure_ssh_authorized_keys(cfg)
     await configure_desktop_credentials(cfg, run_cmd=run_cmd)
 

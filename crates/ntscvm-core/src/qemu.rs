@@ -60,10 +60,25 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
 
     match spec.accel {
         AccelMode::Whpx | AccelMode::Auto => {
-            args.push("-accel".to_string());
-            args.push("whpx,kernel-irqchip=off".to_string());
-            args.push("-accel".to_string());
-            args.push("tcg".to_string());
+            #[cfg(windows)]
+            {
+                args.push("-accel".to_string());
+                args.push("whpx,kernel-irqchip=off".to_string());
+                args.push("-accel".to_string());
+                args.push("tcg".to_string());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                args.push("-accel".to_string());
+                args.push("kvm".to_string());
+                args.push("-accel".to_string());
+                args.push("tcg".to_string());
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                args.push("-accel".to_string());
+                args.push("tcg".to_string());
+            }
         }
         AccelMode::Tcg => {
             args.push("-accel".to_string());
@@ -82,6 +97,10 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
         "none".to_string(),
         "-display".to_string(),
         "none".to_string(),
+        "-boot".to_string(),
+        "menu=off,strict=on".to_string(),
+        "-device".to_string(),
+        "virtio-rng-pci".to_string(),
         "-drive".to_string(),
         format!(
             "if=virtio,file={},format=qcow2,discard=unmap",
@@ -156,10 +175,25 @@ pub fn build_nocloud_qemu_args(cfg: &NoCloudBootConfig<'_>) -> Vec<String> {
 
     match cfg.accel {
         AccelMode::Whpx | AccelMode::Auto => {
-            args.push("-accel".to_string());
-            args.push("whpx,kernel-irqchip=off".to_string());
-            args.push("-accel".to_string());
-            args.push("tcg".to_string());
+            #[cfg(windows)]
+            {
+                args.push("-accel".to_string());
+                args.push("whpx,kernel-irqchip=off".to_string());
+                args.push("-accel".to_string());
+                args.push("tcg".to_string());
+            }
+            #[cfg(target_os = "linux")]
+            {
+                args.push("-accel".to_string());
+                args.push("kvm".to_string());
+                args.push("-accel".to_string());
+                args.push("tcg".to_string());
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
+            {
+                args.push("-accel".to_string());
+                args.push("tcg".to_string());
+            }
         }
         AccelMode::Tcg => {
             args.push("-accel".to_string());
@@ -188,14 +222,18 @@ pub fn build_nocloud_qemu_args(cfg: &NoCloudBootConfig<'_>) -> Vec<String> {
         "none".to_string(),
         "-display".to_string(),
         "none".to_string(),
+        "-boot".to_string(),
+        "menu=off,strict=on".to_string(),
+        "-device".to_string(),
+        "virtio-rng-pci".to_string(),
         "-drive".to_string(),
         format!(
-            "if=virtio,file={},format=qcow2,discard=unmap",
+            "if=virtio,file={},format=qcow2,discard=unmap,cache=unsafe",
             escape_qemu_opt_value(cfg.system_disk)
         ),
         "-drive".to_string(),
         format!(
-            "if=virtio,file={},format=qcow2,discard=unmap",
+            "if=virtio,file={},format=qcow2,discard=unmap,cache=unsafe",
             escape_qemu_opt_value(cfg.home_disk)
         ),
         "-netdev".to_string(),
@@ -589,6 +627,10 @@ mod tests {
                 "none",
                 "-display",
                 "none",
+                "-boot",
+                "menu=off,strict=on",
+                "-device",
+                "virtio-rng-pci",
                 "-drive",
                 r"if=virtio,file=C:\data\vm\system.qcow2,format=qcow2,discard=unmap",
                 "-drive",

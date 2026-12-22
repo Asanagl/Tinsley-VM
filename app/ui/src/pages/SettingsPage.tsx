@@ -2,21 +2,30 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   Cpu,
   Download,
+  ExternalLink,
   FolderOpen,
   Globe,
   HardDrive,
   KeyRound,
   RefreshCw,
   RotateCcw,
+  Terminal,
   Trash2,
 } from 'lucide-react';
-import type { AppSnapshot, VmInstance } from '../lib/types';
+import type {
+  AppSnapshot,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+  VmInstance,
+} from '../lib/types';
 import { isValidPort } from '../lib/encoding';
-import { ipc } from '../lib/ipc';
+import { formatBytes, ipc } from '../lib/ipc';
 import { useSyncedDraft } from '../hooks/useSyncedDraft';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { ProvisionLogPanel, type LogLineEntry } from '../components/ProvisionLogPanel';
 import type { PageId } from '../components/Sidebar';
 
 interface SettingsPageProps {
@@ -36,6 +45,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
   const { draft: proxyPort, setDraft: setProxyPort, markSaved: resetProxyDirty } = useSyncedDraft(
     config.host_proxy_port ? String(config.host_proxy_port) : ''
   );
+  const {
+    draft: downloadUseProxy,
+    setDraft: setDownloadUseProxy,
+    markSaved: resetDownloadUseProxyDirty,
+  } = useSyncedDraft(config.download_use_proxy ?? false);
 
   const {
     draft: importHostKeys,
@@ -52,12 +66,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [factoryConfirmOpen, setFactoryConfirmOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<VmInstance | null>(null);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [serialLogOpen, setSerialLogOpen] = useState(false);
+  const [serialLogEntries, setSerialLogEntries] = useState<LogLineEntry[]>([]);
 
   useEffect(() => {
     resetVcpusDirty();
     resetMemDirty();
     resetStorageDirty();
     resetProxyDirty();
+    resetDownloadUseProxyDirty();
     resetImportHostDirty();
     resetCustomKeysDirty();
     setNotice(null);
@@ -68,6 +87,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     resetMemDirty,
     resetStorageDirty,
     resetProxyDirty,
+    resetDownloadUseProxyDirty,
     resetImportHostDirty,
     resetCustomKeysDirty,
   ]);
@@ -193,6 +213,33 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     }
   };
 
+  const handleToggleDownloadUseProxy = async () => {
+    const next = !downloadUseProxy;
+    setNotice(null);
+    setErrorMsg(null);
+    const trimmed = proxyPort.trim();
+    let portVal: number | null | undefined = undefined;
+    if (trimmed !== '' && trimmed !== '0') {
+      const parsed = Number(trimmed);
+      if (isValidPort(parsed)) {
+        portVal = parsed;
+      }
+    }
+    setDownloadUseProxy(next);
+    setBusy('download-proxy');
+    try {
+      await ipc.updateDownloadProxy(next, portVal);
+      resetDownloadUseProxyDirty();
+      setNotice(t('settings.downloadProxySaved'));
+      await onRefresh();
+    } catch (e) {
+      setDownloadUseProxy(!next);
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleExportDiag = async () => {
     setBusy('diag');
     setNotice(null);
@@ -200,6 +247,92 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     try {
       const res = await ipc.exportDiagnostics();
       setNotice(t('settings.diagExported', { path: res.zip_path }));
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCleanCache = async () => {
+    setBusy('cache');
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const res = await ipc.clearDownloadCache();
+      setNotice(
+        res.removed_files > 0
+          ? t('settings.cacheCleaned', {
+              count: res.removed_files,
+              size: formatBytes(res.freed_bytes),
+            })
+          : t('settings.cacheAlreadyClean')
+      );
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDetectProxy = async () => {
+    setBusy('detect-proxy');
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const det = await ipc.detectHostProxy();
+      if (det.detected_port) {
+        setProxyPort(String(det.detected_port));
+        setNotice(
+          t('settings.proxyDetected', {
+            port: det.detected_port,
+            source: det.source ?? 'local',
+          })
+        );
+      } else {
+        setNotice(t('settings.proxyNotFound'));
+      }
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleLoadSerialLog = async () => {
+    setBusy('serial');
+    setErrorMsg(null);
+    try {
+      const lines = await ipc.tailSerialLog(160);
+      setSerialLogEntries(lines.map((text, idx) => ({ id: idx + 1, source: 'serial', text })));
+      setSerialLogOpen(true);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setBusy('update-check');
+    setErrorMsg(null);
+    setUpdateProgress(null);
+    try {
+      const res = await ipc.checkForUpdate();
+      setUpdateResult(res);
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setBusy('update-install');
+    setErrorMsg(null);
+    try {
+      await ipc.installUpdate((p) => setUpdateProgress(p));
+      setUpdateProgress({ phase: 'done', downloaded_bytes: 1, total_bytes: 1 });
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -376,6 +509,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
               >
                 <span>{busy === 'storage' ? t('settings.migrating') : t('settings.migrateBtn')}</span>
               </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy !== null}
+                onClick={() => void handleCleanCache()}
+              >
+                <Trash2 size={13} />
+                <span>{t('settings.cleanCacheBtn')}</span>
+              </button>
             </div>
           </div>
         </div>
@@ -477,31 +619,187 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
             </button>
           </div>
 
-          <div className="divider-row" style={{ gap: 10, flexWrap: 'wrap' }}>
-            <div style={{ flex: 1, minWidth: 200 }}>
-              <label className="field-label" htmlFor="set-proxy-port">
-                {t('settings.proxyPort')}
-              </label>
+          <div className="divider-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+            <label className="field-label" htmlFor="set-proxy-port" style={{ marginBottom: 0 }}>
+              {t('settings.proxyPort')}
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <input
                 id="set-proxy-port"
                 type="number"
                 min={0}
                 max={65535}
                 className="field-input font-mono-code"
+                style={{ flex: 1, minWidth: 200 }}
                 value={proxyPort}
                 onChange={(e) => setProxyPort(e.target.value)}
                 placeholder={t('settings.proxyPlaceholder')}
               />
+              <button
+                type="button"
+                className="btn"
+                disabled={busy !== null}
+                onClick={() => void handleDetectProxy()}
+              >
+                <span>{t('settings.detectProxyBtn')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy !== null}
+                onClick={handleSyncProxy}
+              >
+                {t('settings.applyProxy')}
+              </button>
             </div>
+          </div>
+
+          <div className="divider-row">
+            <span style={{ fontSize: 13 }}>{t('settings.downloadUseProxyLabel')}</span>
             <button
               type="button"
-              className="btn"
+              role="switch"
+              aria-checked={downloadUseProxy}
+              aria-label={t('settings.downloadUseProxyLabel')}
+              className={`switch-btn${downloadUseProxy ? ' on' : ''}`}
               disabled={busy !== null}
-              onClick={handleSyncProxy}
+              onClick={() => void handleToggleDownloadUseProxy()}
+            />
+          </div>
+        </div>
+      </section>
+
+      {/* Software Updates (tauri-plugin-updater) */}
+      <section className="card">
+        <div className="row-between" style={{ marginBottom: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <ArrowUpCircle size={16} style={{ color: 'var(--accent-blue)' }} />
+            <h2 className="section-label" style={{ margin: 0 }}>{t('settings.sectionUpdates')}</h2>
+          </div>
+          <div className="btn-group">
+            <span className="tag-subtle font-mono-code">{t('app.version')}</span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy !== null}
+              onClick={() => void handleCheckUpdate()}
             >
-              {t('settings.applyProxy')}
+              <RefreshCw size={13} />
+              <span>
+                {busy === 'update-check' ? t('settings.checkingUpdate') : t('settings.checkUpdateBtn')}
+              </span>
             </button>
           </div>
+        </div>
+
+        <div className="update-meta-row">
+          {!updateResult && (
+            <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+              {t('settings.updatesHint')}
+            </span>
+          )}
+
+          {updateResult?.status === 'up_to_date' && (
+            <span className="tag tag-ok">
+              {t('settings.updateUpToDate', { version: updateResult.current_version })}
+            </span>
+          )}
+
+          {updateResult?.status === 'not_configured' && (
+            <div className="row-between" style={{ width: '100%' }}>
+              <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                {t('settings.updateNotConfigured')}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void ipc.openReleasesPage()}
+              >
+                <ExternalLink size={12} />
+                <span>{t('settings.openReleasesBtn')}</span>
+              </button>
+            </div>
+          )}
+
+          {updateResult?.status === 'error' && (
+            <span style={{ fontSize: 12.5, color: 'var(--status-err-text)' }}>
+              {updateResult.error || 'Update check failed'}
+            </span>
+          )}
+
+          {updateResult?.status === 'available' && (
+            <div style={{ width: '100%' }}>
+              <div className="row-between">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span style={{ fontWeight: 600, fontSize: 13 }}>
+                    {t('settings.updateAvailable', { version: updateResult.latest_version ?? '' })}
+                  </span>
+                  {updateResult.pub_date && (
+                    <span className="tag-subtle font-mono-code">
+                      {updateResult.pub_date.slice(0, 10)}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy !== null}
+                  onClick={() => void handleInstallUpdate()}
+                >
+                  <Download size={13} />
+                  <span>{t('settings.updateInstallBtn')}</span>
+                </button>
+              </div>
+              {updateResult.notes && (
+                <div className="update-notes">{updateResult.notes}</div>
+              )}
+              {updateProgress && (
+                <div style={{ marginTop: 10 }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      fontSize: 12,
+                      marginBottom: 6,
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <span>
+                      {updateProgress.phase === 'installing'
+                        ? t('settings.updateInstalling')
+                        : updateProgress.phase === 'done'
+                        ? t('settings.updateRestarting')
+                        : t('settings.updateDownloading')}
+                    </span>
+                    {updateProgress.total_bytes != null && updateProgress.total_bytes > 0 && (
+                      <span className="font-mono-code">
+                        {formatBytes(updateProgress.downloaded_bytes)} /{' '}
+                        {formatBytes(updateProgress.total_bytes)}
+                      </span>
+                    )}
+                  </div>
+                  <div className="hairline-track thick stacked">
+                    <div
+                      className="hairline-layer"
+                      style={{
+                        transform: `scaleX(${
+                          updateProgress.phase === 'done' || updateProgress.phase === 'installing'
+                            ? '1.0000'
+                            : updateProgress.total_bytes && updateProgress.total_bytes > 0
+                            ? Math.min(
+                                1,
+                                updateProgress.downloaded_bytes / updateProgress.total_bytes
+                              ).toFixed(4)
+                            : '0.2500'
+                        })`,
+                        background: 'var(--accent-primary)',
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </section>
 
@@ -510,6 +808,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
         <div className="row-between" style={{ marginBottom: 12 }}>
           <h2 className="section-label" style={{ margin: 0 }}>{t('settings.sectionDanger')}</h2>
           <div className="btn-group">
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy !== null}
+              onClick={() => {
+                if (serialLogOpen) {
+                  setSerialLogOpen(false);
+                } else {
+                  void handleLoadSerialLog();
+                }
+              }}
+            >
+              <Terminal size={13} />
+              <span>
+                {serialLogOpen ? t('settings.hideSerialLog') : t('settings.viewSerialLog')}
+              </span>
+            </button>
             <button
               type="button"
               className="btn btn-sm"
@@ -530,6 +845,18 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
             </button>
           </div>
         </div>
+
+        {serialLogOpen && (
+          <div style={{ marginBottom: 14 }}>
+            <ProvisionLogPanel
+              title={t('logs.serialTitle')}
+              entries={serialLogEntries}
+              showFilters={false}
+              onReload={handleLoadSerialLog}
+              reloading={busy === 'serial'}
+            />
+          </div>
+        )}
 
         {instances.length > 0 && (
           <div className="divider-list">

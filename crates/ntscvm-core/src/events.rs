@@ -220,6 +220,13 @@ pub fn export_diagnostic_bundle(
     }
 
     const MAX_SERIAL_BYTES: usize = 512 * 1024;
+    if paths.last_provision_log_file().is_file() {
+        let text = read_tail_lossy(&paths.last_provision_log_file(), MAX_SERIAL_BYTES)?;
+        zip.start_file("logs/last-provision-failure.log", options)
+            .map_err(|e| CoreError::Other(format!("zip error: {e}")))?;
+        zip.write_all(sanitize_with_literals(&text, &secret_literals).as_bytes())?;
+    }
+
     if paths.serial_log_file().is_file() {
         let text = read_tail_lossy(&paths.serial_log_file(), MAX_SERIAL_BYTES)?;
         zip.start_file("vm/serial.log", options)
@@ -258,6 +265,12 @@ pub fn export_diagnostic_bundle(
         .map_err(|e| CoreError::Other(format!("zip finish error: {e}")))?;
 
     Ok(dest_zip.to_string_lossy().into_owned())
+}
+
+/// Read up to the trailing `max_bytes` of a log file and scrub known secrets/tokens.
+pub fn read_tail_sanitized(path: &Path, max_bytes: usize) -> CoreResult<String> {
+    let raw = read_tail_lossy(path, max_bytes)?;
+    Ok(sanitize_text(&raw))
 }
 
 fn read_tail_lossy(path: &Path, max_bytes: usize) -> CoreResult<String> {

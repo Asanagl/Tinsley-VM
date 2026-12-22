@@ -23,7 +23,7 @@ const tsxSources = import.meta.glob<string>(
   { query: '?raw', import: 'default', eager: true }
 );
 
-describe('NtscVM-Cage v0.1.3 UI, Hooks & IPC Suite', () => {
+describe('NtscVM-Cage v0.2.0 UI, Hooks & IPC Suite', () => {
   beforeEach(() => {
     window.localStorage.clear();
     applyTheme('light');
@@ -316,12 +316,12 @@ describe('NtscVM-Cage v0.1.3 UI, Hooks & IPC Suite', () => {
     });
   });
 
-  it('renders SettingsPage with v0.1.3 version, SSH host key import toggle, and Factory Reset dialog', async () => {
+  it('renders SettingsPage with v0.2.0 version, SSH host key import toggle, and Factory Reset dialog', async () => {
     const sshSpy = vi.spyOn(ipc, 'updateSshSettings');
     render(<App initialPage="settings" />);
 
     await waitFor(() => {
-      expect(screen.getByText(/v0\.1\.3/)).toBeInTheDocument();
+      expect(screen.getAllByText(/v0\.2\.0/).length).toBeGreaterThan(0);
     });
 
     await waitFor(() => {
@@ -370,9 +370,101 @@ describe('NtscVM-Cage v0.1.3 UI, Hooks & IPC Suite', () => {
     await waitFor(
       () => {
         expect(screen.getByText(/Instance ready/i)).toBeInTheDocument();
+        expect(screen.getByText(/Live Provisioning Log/i)).toBeInTheDocument();
+        expect(screen.getByText(/Guest provisioning completed cleanly/i)).toBeInTheDocument();
       },
       { timeout: 3000 }
     );
+  });
+
+  it('renders structured DiagnosisCard on Wizard deploy failure with one-click proxy & cache remediation', async () => {
+    vi.spyOn(ipc, 'createInstance').mockRejectedValueOnce(
+      new Error('error sending request: mirror download timed out')
+    );
+    const proxySpy = vi.spyOn(ipc, 'syncHostProxy');
+    const cacheSpy = vi.spyOn(ipc, 'clearDownloadCache');
+
+    render(<App initialPage="wizard" />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Create Instance & Deploy/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Create Instance & Deploy/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Mirror Timeout or Checksum Error/i)).toBeInTheDocument();
+      expect(screen.getByText('mirror_timeout')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Detect & Sync Proxy/i }));
+    await waitFor(() => {
+      expect(proxySpy).toHaveBeenCalledWith(7897);
+      expect(screen.getByText(/7897/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Clean Temp Cache/i }));
+    await waitFor(() => {
+      expect(cacheSpy).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Show Raw Log/i }));
+    expect(screen.getByText(/mirror download timed out/i)).toBeInTheDocument();
+  });
+
+  it('supports SettingsPage software updates, proxy auto-detect, cache cleanup, and serial log viewer', async () => {
+    resetMockState({
+      updateCheck: {
+        status: 'available',
+        current_version: '0.2.0',
+        latest_version: '0.2.1',
+        notes: 'Reliability fixes and updated cloud manifests.',
+        pub_date: '2026-12-22T00:00:00Z',
+      },
+    });
+    const installSpy = vi.spyOn(ipc, 'installUpdate');
+
+    render(<App initialPage="settings" />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Check for Updates/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Check for Updates/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Update available: v0\.2\.1/i)).toBeInTheDocument();
+      expect(screen.getByText(/Reliability fixes/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Download & Install/i }));
+    await waitFor(() => {
+      expect(installSpy).toHaveBeenCalled();
+      expect(screen.getByText(/Update installed; restarting application/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Auto-Detect/i }));
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Host Proxy Port/i) as HTMLInputElement).value).toBe('7897');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /View Serial Log/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Instance Serial Log/i)).toBeInTheDocument();
+      expect(screen.getByText(/listening on 0\.0\.0\.0:7700/i)).toBeInTheDocument();
+    });
+  });
+
+  it('renders structured DiagnosisCard on OverviewPage when runtime reports an error', async () => {
+    resetMockState({
+      runtime: {
+        state: 'Error',
+        error_message: 'Smart App Control blocked qemu-system-x86_64.exe (OS Error 4551)',
+      },
+    });
+    render(<App initialPage="overview" />);
+    await waitFor(() => {
+      expect(screen.getByText(/QEMU Runtime Blocked or Missing/i)).toBeInTheDocument();
+      expect(screen.getByText('qemu_blocked')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Open Install Dir/i })).toBeInTheDocument();
+    });
   });
 
   it('pauses useVmSnapshot polling while document.hidden and refreshes on visibility resume', async () => {
@@ -607,6 +699,82 @@ describe('NtscVM-Cage v0.1.3 UI, Hooks & IPC Suite', () => {
     fireEvent.click(within(sidebar).getByRole('button', { name: 'Terminal' }));
     await waitFor(() => {
       expect(document.querySelector('.xterm-host')).not.toBeNull();
+    });
+  });
+
+  it('lets users choose Direct vs Proxy download route in Wizard and Settings', async () => {
+    const probeSpy = vi.spyOn(ipc, 'probeMirrors');
+    const createSpy = vi.spyOn(ipc, 'createInstance');
+    const updateProxySpy = vi.spyOn(ipc, 'updateDownloadProxy');
+
+    const { unmount } = render(<App initialPage="wizard" />);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Direct' })).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    // Switch to Proxy with empty port -> validation blocks probe
+    fireEvent.click(screen.getByRole('button', { name: 'Use Proxy' }));
+    fireEvent.click(screen.getByRole('button', { name: /Probe Mirrors/i }));
+    expect(probeSpy).not.toHaveBeenCalled();
+    expect(screen.getByText(/valid local proxy port/i)).toBeInTheDocument();
+
+    // Auto-detect fills 7897 and forwards (true, 7897)
+    fireEvent.click(screen.getByRole('button', { name: /Auto-Detect/i }));
+    await waitFor(() => {
+      expect((screen.getByLabelText(/Host Proxy Port/i) as HTMLInputElement).value).toBe('7897');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Probe Mirrors/i }));
+    await waitFor(() => {
+      expect(probeSpy).toHaveBeenCalledWith('base', 'debian13', true, 7897);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Create Instance & Deploy/i }));
+    await waitFor(() => {
+      expect(createSpy).toHaveBeenCalledWith(
+        expect.any(String),
+        'debian13',
+        expect.any(Array),
+        2,
+        1536,
+        expect.any(Function),
+        expect.any(Function),
+        true,
+        7897
+      );
+    });
+    unmount();
+
+    resetMockState({ config: { download_use_proxy: false, host_proxy_port: 7890 } });
+    render(<App initialPage="settings" />);
+    await waitFor(() => {
+      expect(screen.getByRole('switch', { name: /Use host proxy for image probing/i })).toHaveAttribute(
+        'aria-checked',
+        'false'
+      );
+    });
+    fireEvent.click(screen.getByRole('switch', { name: /Use host proxy for image probing/i }));
+    await waitFor(() => {
+      expect(updateProxySpy).toHaveBeenCalledWith(true, 7890);
+    });
+  });
+
+  it('routes unprovisioned_image diagnosis action to Deploy Wizard from Overview', async () => {
+    resetMockState({
+      runtime: {
+        state: 'Error',
+        error_message: 'VM booted but ntscvm-agent did not become ready within 60s',
+      },
+    });
+    render(<App initialPage="overview" />);
+    await waitFor(() => {
+      expect(screen.getByText('unprovisioned_image')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Open Deploy Wizard/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Open Deploy Wizard/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Deploy Wizard' })).toBeInTheDocument();
     });
   });
 });

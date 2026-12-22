@@ -9,7 +9,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from ntscvm_agent.app import create_app
 from ntscvm_agent.capture import CaptureManager
 from ntscvm_agent.config import RuntimeConfig
-from ntscvm_agent.desktop import DesktopManager
+from ntscvm_agent.desktop import DesktopManager, encode_rfb_vnc_password, generate_vnc_passwd_bytes
 
 
 class _FakeProc:
@@ -176,3 +176,21 @@ async def test_capture_start_conflict_and_stop(tmp_path: Path) -> None:
         d_stop = await r_stop.json()
         assert d_stop["status"] == "stopped"
         assert d_stop["size_bytes"] > 0
+
+
+async def test_rfb_vnc_password_encoding_and_fallback(tmp_path: Path, monkeypatch) -> None:
+    # Verified bit-exact against RFB 3.8 / TigerVNC / noVNC DESECBCipher
+    assert encode_rfb_vnc_password("password").hex() == "dbd83cfd727a1458"
+    assert encode_rfb_vnc_password("a1b2c3d4e5f6").hex() == "ef389dce3df9263a"
+
+    # Even when neither vncpasswd nor tigervncpasswd exists, fallback succeeds cleanly
+    monkeypatch.setattr("ntscvm_agent.desktop.find_vncpasswd_binary", lambda: None)
+    raw = await generate_vnc_passwd_bytes("a1b2c3d4e5f6")
+    assert raw.hex() == "ef389dce3df9263a"
+
+    cfg = RuntimeConfig(agent_token="tok", home_root=tmp_path, vnc_password="a1b2c3d4e5f6")
+    desktop = DesktopManager(config=cfg)
+    passwd_file = tmp_path / ".vnc" / "passwd"
+    ok = await desktop._ensure_vnc_passwd(passwd_file)
+    assert ok is True
+    assert passwd_file.read_bytes().hex() == "ef389dce3df9263a"
