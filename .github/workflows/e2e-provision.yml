@@ -20,15 +20,33 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Resolve E2E Distro Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      distros: ${{ steps.pick.outputs.distros }}
+    steps:
+      - name: Select target distros
+        id: pick
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DISTRO: ${{ inputs.distro }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_DISTRO" ] && [ "$INPUT_DISTRO" != "all" ]; then
+            echo "distros=[\"$INPUT_DISTRO\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo 'distros=["debian13","ubuntu2404","centos_stream9","fedora42","kali"]' >> "$GITHUB_OUTPUT"
+          fi
+
   linux-kvm-provision:
     name: Linux KVM Provision (${{ matrix.distro }})
+    needs: prepare
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        distro: [debian13, ubuntu2404, centos_stream9, fedora42, kali]
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.distro == 'all' || inputs.distro == matrix.distro }}
+        distro: ${{ fromJson(needs.prepare.outputs.distros) }}
     steps:
       - uses: actions/checkout@v4
 
