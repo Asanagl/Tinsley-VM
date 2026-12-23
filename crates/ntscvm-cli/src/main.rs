@@ -4,8 +4,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use ntscvm_core::arch::{
-    AgentTransport, CheckStatus, DistroId, ExecRequest, ImageTier, PackageInstallRequest,
-    PortForwardRule, Protocol, ResetMode, ToolkitId, VmLifecycle,
+    AgentTransport, CheckStatus, DistroId, ExecRequest, ImageTier, NetworkMode,
+    PackageInstallRequest, PortForwardRule, Protocol, ResetMode, ToolkitId, VmLifecycle,
+    VmNetworkConfig, derive_subnet_gateway_dns,
 };
 use ntscvm_core::downloader::{
     ImageManifest, find_images_manifest_for_paths, is_real_hash_for, verify_file_hash,
@@ -16,7 +17,7 @@ use ntscvm_core::manager::{CreateInstanceRequest, VmManager};
 #[command(
     name = "ntscvm",
     version,
-    about = "NtscVM-Cage CLI — local Linux computer networking lab VM"
+    about = "Tinsley-VM CLI — local Linux computer networking lab VM"
 )]
 struct Cli {
     /// Emit machine-readable JSON output
@@ -46,6 +47,11 @@ enum Commands {
         #[command(subcommand)]
         action: PkgCommands,
     },
+    /// Manage interactive guest shell configuration (Zsh + completions)
+    Shell {
+        #[command(subcommand)]
+        action: ShellCommands,
+    },
     /// Manage VM lifecycle
     Vm {
         #[command(subcommand)]
@@ -55,6 +61,11 @@ enum Commands {
     Port {
         #[command(subcommand)]
         action: PortCommands,
+    },
+    /// View or configure per-VM network mode, subnet, static IP, and LAN segment
+    Net {
+        #[command(subcommand)]
+        action: NetCommands,
     },
     /// Open an interactive SSH session into the running VM
     Ssh {
@@ -156,12 +167,25 @@ enum ImageCommands {
 enum VmCommands {
     /// Start the VM (waits for ntscvm-agent healthz; use --foreground to keep JobObject attached)
     Start {
+        /// Specific instance ID to start (defaults to active instance)
+        #[arg(long)]
+        instance: Option<String>,
         /// Stay in foreground with JobObject attached until Ctrl+C
         #[arg(long)]
         foreground: bool,
+        /// Wait for post-boot maintenance (fastboot-v1 trims & DKB cache extraction) before exiting
+        #[arg(long)]
+        wait_maintenance: bool,
     },
     /// Gracefully stop the VM via QMP system_powerdown
-    Stop,
+    Stop {
+        /// Specific instance ID to stop (defaults to active instance)
+        #[arg(long)]
+        instance: Option<String>,
+        /// Stop all running VM instances
+        #[arg(long)]
+        all: bool,
+    },
     /// Show current VM runtime state and live telemetry
     Status,
     /// Reset VM disks (default: system-only preserving /home; --mode system|factory|upgrade-desktop)
@@ -175,6 +199,38 @@ enum VmCommands {
         /// Upgrade system.qcow2 to desktop layer while preserving home.qcow2
         #[arg(long)]
         upgrade_desktop: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum NetCommands {
+    /// Show configured network settings for one or all VM instances
+    Show {
+        #[arg(long)]
+        instance: Option<String>,
+    },
+    /// Update a VM instance's network mode, subnet CIDR, static IP, or LAN segment
+    Set {
+        #[arg(long)]
+        instance: Option<String>,
+        /// Network mode: nat, sandbox, or custom_lan
+        #[arg(long)]
+        mode: Option<String>,
+        /// RFC1918 /24 subnet CIDR (e.g. 10.0.2.0/24 or 10.20.0.0/24)
+        #[arg(long)]
+        subnet: Option<String>,
+        /// Static IPv4 guest address inside the subnet (.4..=.254)
+        #[arg(long)]
+        ip: Option<String>,
+        /// Shared virtual LAN segment name for custom_lan mode
+        #[arg(long)]
+        segment: Option<String>,
+        /// Allow outbound internet NAT on eth0 while in custom_lan mode
+        #[arg(long)]
+        allow_internet: Option<bool>,
+        /// Automatically pick an unoccupied IP inside the subnet
+        #[arg(long)]
+        auto_ip: bool,
     },
 }
 
@@ -218,8 +274,17 @@ enum InstanceCommands {
         distro: String,
         #[arg(long)]
         name: Option<String>,
+        /// Custom Linux guest username (defaults to lowercase tinsley-vm-<model>-<n>)
+        #[arg(long)]
+        username: Option<String>,
+        /// Custom Linux root password (randomly generated if omitted)
+        #[arg(long)]
+        root_password: Option<String>,
         #[arg(long, default_value = "net_core,packet_sec")]
         toolkits: String,
+        /// Additional apt/dnf package names to install during provisioning (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        packages: Vec<String>,
         #[arg(long)]
         vcpus: Option<u32>,
         #[arg(long)]
@@ -244,11 +309,26 @@ enum InstanceCommands {
 enum PkgCommands {
     /// List modular toolkits and installation status inside the running VM
     Ls,
-    /// Install modular toolkits inside the running VM (net_core, packet_sec, web_lab, dev_build, desktop)
-    Install {
-        #[arg(required = true)]
-        toolkits: Vec<String>,
+    /// Search available packages in the guest package manager (apt/dnf)
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 25)]
+        limit: u16,
     },
+    /// Install modular toolkits and/or arbitrary packages inside the running VM
+    Install {
+        #[arg(value_name = "TOOLKITS")]
+        toolkits: Vec<String>,
+        /// Additional apt/dnf package names to install (repeatable or comma-separated)
+        #[arg(long = "pkg", value_delimiter = ',')]
+        packages: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ShellCommands {
+    /// Install Zsh, autosuggestions, syntax-highlighting, fzf, ~/.zshrc and switch login shell
+    SetupZsh,
 }
 
 fn parse_tier(s: &str) -> Result<ImageTier> {
@@ -309,7 +389,7 @@ async fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("NtscVM-Cage Host Environment Doctor");
+                println!("Tinsley-VM Host Environment Doctor");
                 println!("===================================");
                 for c in &report.checks {
                     let badge = match c.status {
@@ -471,7 +551,10 @@ async fn main() -> Result<()> {
             InstanceCommands::Create {
                 distro,
                 name,
+                username,
+                root_password,
                 toolkits,
+                packages,
                 vcpus,
                 memory_mb,
                 verbose,
@@ -491,9 +574,12 @@ async fn main() -> Result<()> {
                 let result = manager
                     .create_and_provision_instance_with_logs(
                         CreateInstanceRequest {
-                            name: name.unwrap_or_else(|| distro.display_name().to_string()),
+                            name: name.unwrap_or_default(),
+                            guest_username: username.as_deref(),
+                            root_password: root_password.as_deref(),
                             distro,
                             toolkits: kits,
+                            custom_packages: packages,
                             vcpus: resolved_vcpus,
                             memory_mb: resolved_mem,
                             manifest_path: None,
@@ -588,7 +674,26 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            PkgCommands::Install { toolkits } => {
+            PkgCommands::Search { query, limit } => {
+                let resp = manager.search_packages(&query, limit).await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
+                } else if resp.results.is_empty() {
+                    println!(
+                        "No packages matched `{}` ({}).",
+                        resp.query, resp.pkg_manager
+                    );
+                } else {
+                    for item in &resp.results {
+                        let mark = if item.installed { "[installed]" } else { "" };
+                        println!("{} {} — {}", item.name, mark, item.summary);
+                    }
+                }
+            }
+            PkgCommands::Install { toolkits, packages } => {
+                if toolkits.is_empty() && packages.is_empty() {
+                    bail!("specify at least one toolkit ID or --pkg <name>");
+                }
                 let parsed_kits: Vec<ToolkitId> = toolkits
                     .iter()
                     .filter_map(|t| match t.as_str() {
@@ -602,7 +707,7 @@ async fn main() -> Result<()> {
                     .collect();
                 let client = manager.agent_client()?;
                 let resp = client
-                    .install_packages(&PackageInstallRequest { toolkits })
+                    .install_packages(&PackageInstallRequest { toolkits, packages })
                     .await?;
                 if resp.exit_code == 0 {
                     let _ = manager.mutate_config(|cfg_mut| {
@@ -637,45 +742,106 @@ async fn main() -> Result<()> {
             }
         },
 
-        Commands::Vm { action } => match action {
-            VmCommands::Start { foreground } => {
-                let rt = if foreground {
-                    manager.start().await?
+        Commands::Shell { action } => match action {
+            ShellCommands::SetupZsh => {
+                let resp = manager.setup_zsh_shell().await?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&resp)?);
                 } else {
-                    manager.start_detached().await?
+                    println!(
+                        "Shell setup ok={} | default={} | zsh={} autosuggest={} highlight={} fzf={} zshrc={}",
+                        resp.ok,
+                        resp.shell.default,
+                        resp.shell.zsh_installed,
+                        resp.shell.autosuggestions,
+                        resp.shell.syntax_highlighting,
+                        resp.shell.fzf,
+                        resp.shell.zshrc_configured
+                    );
+                    if !resp.log.trim().is_empty() {
+                        println!("{}", resp.log);
+                    }
+                }
+                if !resp.ok {
+                    bail!("zsh setup failed");
+                }
+            }
+        },
+
+        Commands::Vm { action } => match action {
+            VmCommands::Start {
+                instance,
+                foreground,
+                wait_maintenance,
+            } => {
+                let target_id = if let Some(id) = instance {
+                    id
+                } else {
+                    manager.load_config()?.active_instance_id
                 };
+                let rt = if foreground {
+                    manager.start_instance(&target_id).await?
+                } else {
+                    manager.start_instance_detached(&target_id).await?
+                };
+                if wait_maintenance {
+                    manager.wait_for_maintenance().await;
+                }
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&rt.sanitized())?);
                 } else {
                     println!(
-                        "VM Running (PID {:?}, accel {:?}, SSH 127.0.0.1:{:?}, Agent 127.0.0.1:{:?})",
-                        rt.qemu_pid, rt.accel, rt.ssh_port, rt.agent_port
+                        "VM Running (id={}, PID {:?}, accel {:?}, boot {:?} in {:?} ms, mode {:?}, ip {:?}, SSH 127.0.0.1:{:?}, Agent 127.0.0.1:{:?})",
+                        rt.instance_id,
+                        rt.qemu_pid,
+                        rt.accel,
+                        rt.boot_mode,
+                        rt.boot_ms,
+                        rt.network_mode,
+                        rt.lan_ip.as_deref().or(rt.guest_ip.as_deref()),
+                        rt.ssh_port,
+                        rt.agent_port
                     );
                 }
                 if foreground {
                     tokio::select! {
                         _ = tokio::signal::ctrl_c() => {
-                            let _ = manager.stop().await;
+                            let _ = manager.stop_instance(&target_id).await;
                         }
                         _ = async {
                             loop {
                                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                                if let Ok(st) = manager.status().await
-                                    && !st.state.is_active()
-                                {
-                                    break;
+                                if let Ok(cfg) = manager.load_config() {
+                                    let paths = manager.effective_paths_for(&cfg);
+                                    if let Ok(st) = manager.status_for_instance(&cfg, &paths, &target_id).await
+                                        && !st.state.is_active()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                         } => {}
                     }
                 }
             }
-            VmCommands::Stop => {
-                let rt = manager.stop().await?;
-                if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&rt.sanitized())?);
+            VmCommands::Stop { instance, all } => {
+                if all {
+                    manager.stop_all().await;
+                    if cli.json {
+                        println!("{}", serde_json::json!({ "stopped_all": true }));
+                    } else {
+                        println!("All running VMs stopped.");
+                    }
                 } else {
-                    println!("VM stopped (state: {})", rt.state);
+                    let rt = match instance {
+                        Some(id) => manager.stop_instance(&id).await?,
+                        None => manager.stop().await?,
+                    };
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&rt.sanitized())?);
+                    } else {
+                        println!("VM stopped (id={}, state: {})", rt.instance_id, rt.state);
+                    }
                 }
             }
             VmCommands::Status => {
@@ -684,12 +850,14 @@ async fn main() -> Result<()> {
                     println!("{}", serde_json::to_string_pretty(&rt.sanitized())?);
                 } else {
                     println!(
-                        "Instance: {} ({}) | State: {} | Tier: {} | Accel: {:?} | PID: {:?} | SSH: {:?} | Agent: {:?}",
+                        "Instance: {} ({}) | State: {} | Tier: {} | Accel: {:?} | Boot: {:?} ({:?} ms) | PID: {:?} | SSH: {:?} | Agent: {:?}",
                         rt.instance_id,
                         rt.distro,
                         rt.state,
                         rt.tier,
                         rt.accel,
+                        rt.boot_mode,
+                        rt.boot_ms,
                         rt.qemu_pid,
                         rt.ssh_port,
                         rt.agent_port
@@ -909,6 +1077,101 @@ async fn main() -> Result<()> {
                     println!(
                         "Removed {} temp/partial file(s), freed {} bytes.",
                         res.removed_files, res.freed_bytes
+                    );
+                }
+            }
+        },
+
+        Commands::Net { action } => match action {
+            NetCommands::Show { instance } => {
+                let cfg = manager.load_config()?;
+                let paths = manager.effective_paths_for(&cfg);
+                let targets: Vec<_> = match instance {
+                    Some(id) => cfg.instances.into_iter().filter(|i| i.id == id).collect(),
+                    None => cfg.instances,
+                };
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&targets)?);
+                } else if targets.is_empty() {
+                    println!("No matching VM instances found.");
+                } else {
+                    for inst in targets {
+                        let st = manager
+                            .read_runtime_state_for(&manager.load_config()?, &paths, &inst.id)
+                            .map(|r| r.state.to_string())
+                            .unwrap_or_else(|_| "Unknown".into());
+                        let (gw, dns) = derive_subnet_gateway_dns(&inst.network.subnet_cidr)
+                            .unwrap_or_else(|_| ("10.0.2.2".into(), "10.0.2.3".into()));
+                        println!(
+                            "{} ({}) [{}] | mode={} | subnet={} | ip={} | gw={} dns={} | segment={} | allow_internet={}",
+                            inst.name,
+                            inst.id,
+                            st,
+                            inst.network.mode,
+                            inst.network.subnet_cidr,
+                            inst.network.guest_ip,
+                            gw,
+                            dns,
+                            inst.network.lan_segment,
+                            inst.network.allow_internet
+                        );
+                    }
+                }
+            }
+            NetCommands::Set {
+                instance,
+                mode,
+                subnet,
+                ip,
+                segment,
+                allow_internet,
+                auto_ip,
+            } => {
+                let cfg = manager.load_config()?;
+                let target_id = instance.unwrap_or_else(|| cfg.active_instance_id.clone());
+                let Some(existing) = cfg.instances.iter().find(|i| i.id == target_id) else {
+                    bail!("instance `{target_id}` not found");
+                };
+                let mut next: VmNetworkConfig = existing.network.clone();
+                if let Some(m) = mode {
+                    next.mode = match m.to_ascii_lowercase().as_str() {
+                        "nat" => NetworkMode::Nat,
+                        "sandbox" => NetworkMode::Sandbox,
+                        "custom_lan" | "custom-lan" | "lan" => NetworkMode::CustomLan,
+                        other => bail!(
+                            "unsupported network mode `{other}`; expected `nat`, `sandbox`, or `custom_lan`"
+                        ),
+                    };
+                }
+                if let Some(s) = subnet {
+                    next.subnet_cidr = s;
+                }
+                if auto_ip {
+                    next.guest_ip =
+                        manager.suggest_guest_ip(&next.subnet_cidr, Some(&target_id))?;
+                } else if let Some(addr) = ip {
+                    next.guest_ip = addr;
+                }
+                if let Some(seg) = segment {
+                    next.lan_segment = seg;
+                }
+                if let Some(allow) = allow_internet {
+                    next.allow_internet = allow;
+                }
+                let saved = manager.update_instance_network(&target_id, next).await?;
+                let updated = saved.instances.iter().find(|i| i.id == target_id);
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&updated)?);
+                } else if let Some(inst) = updated {
+                    println!(
+                        "Updated network for `{}` ({}): mode={}, subnet={}, ip={}, segment={}, allow_internet={}",
+                        inst.name,
+                        inst.id,
+                        inst.network.mode,
+                        inst.network.subnet_cidr,
+                        inst.network.guest_ip,
+                        inst.network.lan_segment,
+                        inst.network.allow_internet
                     );
                 }
             }

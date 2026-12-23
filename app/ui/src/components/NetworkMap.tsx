@@ -1,7 +1,7 @@
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { Activity, ArrowRight, Disc, Globe, Server } from 'lucide-react';
-import type { HealthSnapshot, PortForwardRule } from '../lib/types';
+import { Activity, ArrowRight, Disc, Globe, Network, Server, Shield } from 'lucide-react';
+import type { HealthSnapshot, PortForwardRule, RuntimeState, VmNetworkConfig } from '../lib/types';
 import { formatBps } from '../lib/ipc';
 import { DualSparkline } from './Sparkline';
 
@@ -12,6 +12,8 @@ interface NetworkMapProps {
   rxHistory: number[];
   txHistory: number[];
   captureBusy: boolean;
+  network?: VmNetworkConfig;
+  runtime?: RuntimeState;
   onToggleCapture: () => void;
   onNavigatePorts: () => void;
 }
@@ -24,6 +26,8 @@ export const NetworkMap: React.FC<NetworkMapProps> = React.memo(
     rxHistory,
     txHistory,
     captureBusy,
+    network,
+    runtime,
     onToggleCapture,
     onNavigatePorts,
   }) => {
@@ -31,6 +35,34 @@ export const NetworkMap: React.FC<NetworkMapProps> = React.memo(
     const captureActive = Boolean(health?.capture_active);
     const activeRules = portForwards.filter((r) => r.enabled).length;
     const primaryNic = health?.primary_interface || 'auto';
+    const mode = (running ? runtime?.network_mode : undefined) ?? network?.mode ?? 'nat';
+    const subnetCidr =
+      mode === 'custom_lan'
+        ? network?.subnet_cidr || '10.20.0.0/24'
+        : network?.subnet_cidr || '10.0.2.0/24';
+    const displayIp =
+      mode === 'custom_lan'
+        ? (running ? runtime?.lan_ip : undefined) || network?.guest_ip || '10.20.0.10'
+        : (running ? runtime?.guest_ip : undefined) || network?.guest_ip || '10.0.2.15';
+    const midTitle =
+      mode === 'custom_lan'
+        ? `LanHub (${network?.lan_segment || 'lab-net-1'})`
+        : mode === 'sandbox'
+        ? `${t('overview.topoSlirp')} (${t('settings.netIsolatedBadge')})`
+        : t('overview.topoSlirp');
+    const NetIcon = mode === 'sandbox' ? Shield : mode === 'custom_lan' ? Network : Globe;
+    const badgeCls =
+      mode === 'sandbox'
+        ? 'net-mode-badge net-mode-sandbox'
+        : mode === 'custom_lan'
+        ? 'net-mode-badge net-mode-lan'
+        : 'net-mode-badge net-mode-nat';
+    const modeLabel =
+      mode === 'sandbox'
+        ? t('settings.netModeSandboxBadge')
+        : mode === 'custom_lan'
+        ? `${t('settings.netModeLanBadge')} (${network?.lan_segment || 'lab-net-1'})`
+        : t('settings.netModeNatBadge');
 
     return (
       <section className="card">
@@ -38,6 +70,10 @@ export const NetworkMap: React.FC<NetworkMapProps> = React.memo(
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Activity size={16} style={{ color: 'var(--accent-blue)' }} />
             <h2 className="section-label" style={{ margin: 0 }}>{t('overview.topoTitle')}</h2>
+            <span className={badgeCls}>
+              <NetIcon size={12} />
+              <span>{modeLabel}</span>
+            </span>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             {running && (
@@ -78,12 +114,12 @@ export const NetworkMap: React.FC<NetworkMapProps> = React.memo(
           <div className="topo-node">
             <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600, fontSize: 13 }}>
               <Activity size={15} style={{ color: 'var(--status-ok)' }} />
-              <span>{t('overview.topoSlirp')}</span>
+              <span>{midTitle}</span>
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>
               {running && health
                 ? `RX ${formatBps(health.rx_bps)} · TX ${formatBps(health.tx_bps)}`
-                : '10.0.2.0/24'}
+                : subnetCidr}
             </div>
             {running && rxHistory.length > 0 && (
               <div style={{ marginTop: 6 }}>
@@ -108,7 +144,7 @@ export const NetworkMap: React.FC<NetworkMapProps> = React.memo(
               <span>{t('overview.topoGuest')}</span>
             </div>
             <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>
-              {primaryNic} &middot; 10.0.2.15
+              {primaryNic} &middot; {displayIp}
             </div>
           </div>
         </div>

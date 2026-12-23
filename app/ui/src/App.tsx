@@ -4,10 +4,13 @@ import { setAppLanguage } from './i18n';
 import { useTheme } from './hooks/useTheme';
 import { useTelemetryHistory } from './hooks/useTelemetryHistory';
 import { useVmSnapshot } from './hooks/useVmSnapshot';
+import { useDeployQueue } from './hooks/useDeployQueue';
+import { ToastProvider, useToast } from './hooks/useToast';
 import { ipc } from './lib/ipc';
 import type { AppSnapshot, VmInstance, VmState } from './lib/types';
 import type { PageId } from './components/Sidebar';
 import { MobileBottomNav, MobileTopbar, Sidebar } from './components/Sidebar';
+import { ToastViewport } from './components/ToastViewport';
 import { OverviewPage } from './pages/OverviewPage';
 
 const TerminalPage = React.lazy(() =>
@@ -50,7 +53,17 @@ export function computePollIntervalMs(state: VmState | undefined, page: PageId):
 }
 
 export function App({ initialPage }: { initialPage?: PageId } = {}) {
+  return (
+    <ToastProvider>
+      <AppInner initialPage={initialPage} />
+      <ToastViewport />
+    </ToastProvider>
+  );
+}
+
+function AppInner({ initialPage }: { initialPage?: PageId } = {}) {
   const { t, i18n } = useTranslation();
+  const toast = useToast();
   const { theme, toggleTheme } = useTheme();
   const [page, setPage] = useState<PageId>(initialPage ?? 'overview');
   const pageRef = useRef<PageId>(page);
@@ -97,6 +110,7 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
 
   const running = snapshot?.runtime.state === 'Running';
   const telemetrySamples = useTelemetryHistory(snapshot?.health ?? null, Boolean(running));
+  const deployQueue = useDeployQueue(refresh);
 
   const lang: 'zh-CN' | 'en-US' = i18n.language === 'en-US' ? 'en-US' : 'zh-CN';
 
@@ -111,6 +125,27 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
   const handleToggleCollapse = useCallback(() => {
     setSidebarCollapsed((c) => !c);
   }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.key.toLowerCase() !== 'b') return;
+      const target = e.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest('.xterm')))
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleToggleCollapse();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToggleCollapse]);
 
   const handleOpenMenu = useCallback(() => {
     setMobileOpen(true);
@@ -127,19 +162,30 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
   const handleSwitchInstance = useCallback(
     async (id: string) => {
       setSwitchError(null);
+      const targetName =
+        snapshot?.config.instances?.find((inst) => inst.id === id)?.name ?? id;
       try {
-        await ipc.switchInstance(id);
+        await toast.track(
+          t('toast.vmSwitching'),
+          async () => {
+            await ipc.switchInstance(id);
+          },
+          {
+            success: t('toast.vmSwitched', { name: targetName }),
+          }
+        );
       } catch (e) {
         setSwitchError(e instanceof Error ? e.message : String(e));
       } finally {
         await refresh();
       }
     },
-    [refresh]
+    [refresh, snapshot?.config.instances, t, toast]
   );
 
   const vmState = snapshot?.runtime.state ?? 'Uninitialized';
   const instances = snapshot?.config.instances ?? EMPTY_INSTANCES;
+  const instanceStates = snapshot?.instance_states;
   const activeInstanceId = snapshot?.config.active_instance_id ?? instances[0]?.id ?? 'default';
   const accel = snapshot?.runtime.accel;
   const widePage = page === 'terminal' || page === 'desktop';
@@ -157,8 +203,10 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
         onSelect={setPage}
         vmState={vmState}
         instances={instances}
+        instanceStates={instanceStates}
         activeInstanceId={activeInstanceId}
         accel={accel}
+        deployActiveCount={deployQueue.activeCount}
         onSwitchInstance={handleSwitchInstance}
         onNewInstance={handleNewInstance}
         collapsed={sidebarCollapsed}
@@ -199,6 +247,8 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
                   <OverviewPage
                     snapshot={snapshot}
                     telemetrySamples={telemetrySamples}
+                    deployQueue={deployQueue}
+                    onSwitchInstance={handleSwitchInstance}
                     onRefresh={refresh}
                     onNavigate={setPage}
                   />
@@ -209,6 +259,7 @@ export function App({ initialPage }: { initialPage?: PageId } = {}) {
                 <div key="wizard" className="page-view">
                   <WizardPage
                     snapshot={snapshot}
+                    deployQueue={deployQueue}
                     onRefresh={refresh}
                     onComplete={handleWizardComplete}
                     onNavigate={setPage}

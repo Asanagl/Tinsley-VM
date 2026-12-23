@@ -1,5 +1,6 @@
 import type {
   AppSnapshot,
+  BalloonState,
   CacheCleanResult,
   DesktopCredentials,
   DesktopMode,
@@ -14,12 +15,16 @@ import type {
   ImageTier,
   InstallDriveInfo,
   MirrorProbe,
+  NetworkMode,
   PackageCatalogResponse,
   PackageInstallResponse,
+  PackageSearchResponse,
   PortForwardRule,
   Protocol,
   ProvisionLogChunk,
   RuntimeState,
+  ShellKind,
+  ShellSetupResponse,
   SshSettingsResult,
   ToolkitId,
   UpdateCheckResult,
@@ -27,6 +32,8 @@ import type {
   UpdateProgressEvent,
   VmConfig,
   VmInstance,
+  VmNetworkConfig,
+  VmState,
 } from './types';
 
 declare global {
@@ -35,6 +42,256 @@ declare global {
       invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
     };
   }
+}
+
+const DISTRO_MODEL_LABELS: Record<DistroId, string> = {
+  debian13: 'Debian',
+  ubuntu2404: 'Ubuntu',
+  centos_stream9: 'CentOS',
+  fedora42: 'Fedora',
+  kali: 'Kali',
+};
+
+const RESERVED_LINUX_USERS = new Set([
+  'root',
+  'daemon',
+  'bin',
+  'sys',
+  'sync',
+  'games',
+  'man',
+  'lp',
+  'mail',
+  'news',
+  'uucp',
+  'proxy',
+  'www-data',
+  'backup',
+  'list',
+  'irc',
+  'nobody',
+  'systemd-network',
+  'systemd-resolve',
+  'sshd',
+  'messagebus',
+  'polkitd',
+  'xrdp',
+]);
+
+function nextDefaultInstanceIndex(distro: DistroId, existing: VmInstance[] = []): number {
+  const model = DISTRO_MODEL_LABELS[distro] ?? distro;
+  const modelLower = model.toLowerCase();
+  let n = 1;
+  while (true) {
+    const candidateName = `Tinsley-VM-${model}-${n}`.toLowerCase();
+    const candidateUser = `tinsley-vm-${modelLower}-${n}`.toLowerCase();
+    const taken = existing.some(
+      (inst) =>
+        inst.name.toLowerCase() === candidateName ||
+        (inst.guest_username ?? '').toLowerCase() === candidateUser
+    );
+    if (!taken) return n;
+    n += 1;
+  }
+}
+
+export function suggestDefaultInstanceName(distro: DistroId, existing: VmInstance[] = []): string {
+  const model = DISTRO_MODEL_LABELS[distro] ?? distro;
+  return `Tinsley-VM-${model}-${nextDefaultInstanceIndex(distro, existing)}`;
+}
+
+export function suggestDefaultGuestUsername(distro: DistroId, existing: VmInstance[] = []): string {
+  const model = (DISTRO_MODEL_LABELS[distro] ?? distro).toLowerCase();
+  return `tinsley-vm-${model}-${nextDefaultInstanceIndex(distro, existing)}`;
+}
+
+export function validateGuestUsername(raw: string): 'invalid_format' | 'reserved' | null {
+  const user = raw.trim().toLowerCase();
+  if (!user) return null;
+  if (user.length > 32 || !/^[a-z_][a-z0-9_-]{0,31}$/.test(user)) {
+    return 'invalid_format';
+  }
+  if (RESERVED_LINUX_USERS.has(user)) {
+    return 'reserved';
+  }
+  return null;
+}
+
+export const PACKAGE_NAME_REGEX = /^[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}$/;
+
+export function validatePackageName(raw: string): boolean {
+  return PACKAGE_NAME_REGEX.test(raw.trim());
+}
+
+export function parsePackageInput(raw: string): { valid: string[]; invalid: string[] } {
+  const tokens = raw
+    .split(/[\s,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const valid: string[] = [];
+  const invalid: string[] = [];
+  for (const tok of tokens) {
+    if (validatePackageName(tok)) {
+      if (!valid.includes(tok)) valid.push(tok);
+    } else if (!invalid.includes(tok)) {
+      invalid.push(tok);
+    }
+  }
+  return { valid, invalid };
+}
+
+export const POPULAR_EXTRA_PACKAGES = [
+  'htop',
+  'ripgrep',
+  'gdb',
+  'strace',
+  'ltrace',
+  'tree',
+  'unzip',
+  'tmux',
+];
+
+export function getToolkitPackagesForDistro(distro: DistroId, toolkit: ToolkitId): string[] {
+  const isDnf = distro === 'centos_stream9' || distro === 'fedora42';
+  switch (toolkit) {
+    case 'net_core':
+      return isDnf
+        ? ['iproute', 'net-tools', 'iputils', 'traceroute', 'mtr', 'ethtool', 'nmap-ncat', 'socat', 'wget', 'bind-utils', 'whois', 'iperf3', 'nftables', 'iptables-nft', 'conntrack-tools', 'bridge-utils']
+        : ['iproute2', 'net-tools', 'iputils-ping', 'arping', 'traceroute', 'mtr-tiny', 'ethtool', 'netcat-openbsd', 'socat', 'curl', 'wget', 'dnsutils', 'whois', 'iperf3', 'nftables', 'iptables', 'conntrack', 'bridge-utils'];
+    case 'packet_sec':
+      if (isDnf) return ['tcpdump', 'wireshark-cli', 'nmap', 'python3-scapy'];
+      return distro === 'kali'
+        ? ['tcpdump', 'tshark', 'nmap', 'hping3', 'python3-scapy', 'masscan', 'netdiscover', 'sqlmap']
+        : ['tcpdump', 'tshark', 'nmap', 'hping3', 'python3-scapy'];
+    case 'web_lab':
+      return isDnf
+        ? ['nginx', 'dnsmasq', 'lftp', 'telnet', 'jq', 'python3-pip']
+        : ['nginx-light', 'dnsmasq-base', 'lftp', 'telnet', 'jq', 'python3-pip'];
+    case 'dev_build':
+      return isDnf
+        ? ['git', 'vim-enhanced', 'nano', 'tmux', 'gcc', 'gcc-c++', 'make', 'bash-completion']
+        : ['git', 'vim', 'nano', 'tmux', 'build-essential', 'python3-venv', 'bash-completion'];
+    case 'desktop':
+      return isDnf
+        ? ['xfce4-session', 'xfwm4', 'xfce4-panel', 'xfce4-terminal', 'tigervnc-server-minimal', 'xrdp', 'novnc', 'wireshark', 'firefox']
+        : ['xfce4-session', 'xfwm4', 'xfce4-panel', 'xfce4-terminal', 'tigervnc-standalone-server', 'novnc', 'xrdp', 'wireshark', distro === 'ubuntu2404' ? 'firefox' : 'firefox-esr'];
+  }
+}
+
+export const DEFAULT_VM_NETWORK: VmNetworkConfig = {
+  mode: 'nat',
+  subnet_cidr: '10.0.2.0/24',
+  guest_ip: '10.0.2.15',
+  lan_segment: 'lab-net-1',
+  allow_internet: false,
+  mac_address: '',
+};
+
+export const NETWORK_SUBNET_PRESETS = [
+  '10.0.2.0/24',
+  '10.20.0.0/24',
+  '192.168.100.0/24',
+  '172.16.10.0/24',
+];
+
+export function getEffectiveNetwork(inst?: VmInstance | null): VmNetworkConfig {
+  const n = inst?.network;
+  if (!n) return { ...DEFAULT_VM_NETWORK };
+  return {
+    mode: n.mode ?? 'nat',
+    subnet_cidr: n.subnet_cidr || '10.0.2.0/24',
+    guest_ip: n.guest_ip || '10.0.2.15',
+    lan_segment: n.lan_segment || 'lab-net-1',
+    allow_internet: Boolean(n.allow_internet),
+    mac_address: n.mac_address ?? '',
+  };
+}
+
+export function parsePrivateSlash24(cidr: string): [number, number, number] | null {
+  const trimmed = cidr.trim();
+  const parts = trimmed.split('/');
+  if (parts.length !== 2 || parts[1] !== '24') return null;
+  const nums = parts[0].split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : -1));
+  if (nums.length !== 4 || nums.some((n) => n < 0 || n > 255) || nums[3] !== 0) return null;
+  const [a, b, c] = nums;
+  const isPrivate =
+    a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+  return isPrivate ? [a, b, c] : null;
+}
+
+export function deriveSubnetGatewayDns(cidr: string): { gateway: string; dns: string } | null {
+  const p = parsePrivateSlash24(cidr);
+  if (!p) return null;
+  return { gateway: `${p[0]}.${p[1]}.${p[2]}.2`, dns: `${p[0]}.${p[1]}.${p[2]}.3` };
+}
+
+export function suggestAvailableIpLocal(
+  subnetCidr: string,
+  instances: VmInstance[],
+  excludeInstanceId?: string
+): string | null {
+  const p = parsePrivateSlash24(subnetCidr);
+  if (!p) return null;
+  const [a, b, c] = p;
+  const used = new Set(
+    instances
+      .filter((inst) => inst.id !== excludeInstanceId)
+      .map((inst) => getEffectiveNetwork(inst).guest_ip.trim())
+  );
+  const order: number[] = [];
+  if (a === 10 && b === 0 && c === 2) {
+    for (let i = 15; i <= 254; i++) order.push(i);
+    for (let i = 10; i <= 14; i++) order.push(i);
+    for (let i = 4; i <= 9; i++) order.push(i);
+  } else {
+    for (let i = 10; i <= 254; i++) order.push(i);
+    for (let i = 4; i <= 9; i++) order.push(i);
+  }
+  for (const octet of order) {
+    const candidate = `${a}.${b}.${c}.${octet}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return null;
+}
+
+export type NetworkValidationError =
+  | { code: 'invalid_subnet' }
+  | { code: 'invalid_ip' }
+  | { code: 'ip_outside_subnet' }
+  | { code: 'ip_reserved' }
+  | { code: 'invalid_segment' }
+  | { code: 'ip_conflict'; conflictName: string; conflictIp: string };
+
+export function validateNetworkDraft(
+  draft: VmNetworkConfig,
+  instances: VmInstance[],
+  targetId: string
+): NetworkValidationError | null {
+  const p = parsePrivateSlash24(draft.subnet_cidr);
+  if (!p) return { code: 'invalid_subnet' };
+  const ipStr = draft.guest_ip.trim();
+  const octs = ipStr.split('.').map((s) => (/^\d+$/.test(s) ? Number(s) : -1));
+  if (octs.length !== 4 || octs.some((n) => n < 0 || n > 255)) {
+    return { code: 'invalid_ip' };
+  }
+  if (octs[0] !== p[0] || octs[1] !== p[1] || octs[2] !== p[2]) {
+    return { code: 'ip_outside_subnet' };
+  }
+  if (octs[3] < 4 || octs[3] > 254) {
+    return { code: 'ip_reserved' };
+  }
+  const seg = draft.lan_segment.trim() || 'lab-net-1';
+  if (draft.mode === 'custom_lan' && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(seg)) {
+    return { code: 'invalid_segment' };
+  }
+  const normIp = octs.join('.');
+  const conflict = instances.find(
+    (inst) => inst.id !== targetId && getEffectiveNetwork(inst).guest_ip.trim() === normIp
+  );
+  if (conflict) {
+    return { code: 'ip_conflict', conflictName: conflict.name, conflictIp: normIp };
+  }
+  return null;
 }
 
 export function isTauriRuntime(): boolean {
@@ -77,6 +334,9 @@ let mockConfig: VmConfig = {
   instances: [{ ...DEFAULT_INSTANCE }],
   import_host_ssh_keys: true,
   custom_ssh_public_keys: [],
+  fast_boot: true,
+  close_to_tray: true,
+  idle_reclaim: true,
   port_forwards: [
     {
       id: 'pf-http-8080',
@@ -115,10 +375,21 @@ let mockRuntime: RuntimeState = {
   qmp_port: 14444,
   qemu_pid: 4812,
   error_message: null,
+  boot_mode: 'direct',
+  boot_ms: 4600,
+  agent_channel_port: 17701,
 };
 
+let mockBalloon: BalloonState | null = {
+  configured_mb: 1536,
+  actual_mb: 1536,
+  reclaimed_mb: 0,
+};
+let mockPushActive = false;
+let mockSeq = 0;
+
 let mockInstallDrive: InstallDriveInfo = {
-  exe_path: 'C:\\Users\\Student\\AppData\\Local\\Programs\\NtscVM-Cage\\NtscVM-Cage.exe',
+  exe_path: 'C:\\Users\\Student\\AppData\\Local\\Programs\\Tinsley-VM\\Tinsley-VM.exe',
   exe_drive: 'C:',
   system_drive: 'C:',
   on_system_drive: true,
@@ -292,6 +563,14 @@ let mockHealth: HealthSnapshot = {
   capture_file: null,
   primary_interface: 'eth0',
   distro: 'debian13',
+  shell: {
+    default: 'zsh',
+    zsh_installed: true,
+    autosuggestions: true,
+    syntax_highlighting: true,
+    fzf: true,
+    zshrc_configured: true,
+  },
   listening_ports: [
     { protocol: 'tcp', port: 22, process_name: 'sshd', pid: 412, bind_addr: '0.0.0.0' },
     { protocol: 'tcp', port: 80, process_name: 'nginx', pid: 618, bind_addr: '0.0.0.0' },
@@ -299,6 +578,29 @@ let mockHealth: HealthSnapshot = {
     { protocol: 'udp', port: 5353, process_name: 'dnsmasq', pid: 722, bind_addr: '0.0.0.0' },
   ],
 };
+
+let mockRootPasswords: Record<string, string> = {};
+let mockInstalledCustomPackages = new Set<string>();
+let mockInstanceStates: Record<string, VmState> = { default: 'Running' };
+
+const MOCK_REPO_PACKAGES: { name: string; summary: string }[] = [
+  { name: 'htop', summary: 'interactive processes viewer' },
+  { name: 'ripgrep', summary: 'recursively searches directories for a regex pattern' },
+  { name: 'gdb', summary: 'GNU Debugger' },
+  { name: 'strace', summary: 'system call tracer' },
+  { name: 'ltrace', summary: 'tracks runtime library calls in dynamically linked programs' },
+  { name: 'tree', summary: 'displays an indented directory tree, in color' },
+  { name: 'unzip', summary: 'de-archiver for .zip files' },
+  { name: 'radare2', summary: 'advanced commandline hexadecimal editor and reverse engineering framework' },
+  { name: 'python3-pwntools', summary: 'CTF framework and exploit development library' },
+  { name: 'wireshark', summary: 'network traffic analyzer - graphical interface' },
+  { name: 'tshark', summary: 'network traffic analyzer - console version' },
+  { name: 'nmap', summary: 'The Network Mapper' },
+  { name: 'nginx', summary: 'small, powerful, scalable web/proxy server' },
+  { name: 'tmux', summary: 'terminal multiplexer' },
+  { name: 'jq', summary: 'lightweight and flexible command-line JSON processor' },
+  { name: 'curl', summary: 'command line tool for transferring data with URL syntax' },
+];
 
 const INITIAL_MOCK_FILES: Record<string, FileEntry[]> = {
   '/home/ntsc': [
@@ -327,6 +629,10 @@ export function resetMockState(
     install_drive: Partial<InstallDriveInfo>;
     updateCheck: Partial<UpdateCheckResult> | null;
     serialLog: string[];
+    balloon: BalloonState | null;
+    push_active: boolean;
+    seq: number;
+    instance_states: Record<string, VmState>;
   }>
 ) {
   mockFilesMap = structuredClone(INITIAL_MOCK_FILES);
@@ -345,8 +651,10 @@ export function resetMockState(
   if (overrides?.config?.tier === 'desktop') {
     mockInstalledToolkits.add('desktop');
   }
+  mockRootPasswords = {};
+  mockInstalledCustomPackages = new Set<string>();
   mockInstallDrive = {
-    exe_path: 'C:\\Users\\Student\\AppData\\Local\\Programs\\NtscVM-Cage\\NtscVM-Cage.exe',
+    exe_path: 'C:\\Users\\Student\\AppData\\Local\\Programs\\Tinsley-VM\\Tinsley-VM.exe',
     exe_drive: 'C:',
     system_drive: 'C:',
     on_system_drive: true,
@@ -377,6 +685,9 @@ export function resetMockState(
     ],
     import_host_ssh_keys: true,
     custom_ssh_public_keys: [],
+    fast_boot: true,
+    close_to_tray: true,
+    idle_reclaim: true,
     port_forwards: [
       {
         id: 'pf-http-8080',
@@ -415,8 +726,29 @@ export function resetMockState(
     qmp_port: 14444,
     qemu_pid: 4812,
     error_message: null,
+    boot_mode: 'direct',
+    boot_ms: 4600,
+    agent_channel_port: 17701,
     ...overrides?.runtime,
   };
+  mockBalloon =
+    overrides && 'balloon' in overrides
+      ? overrides.balloon ?? null
+      : {
+          configured_mb: mockConfig.memory_mb,
+          actual_mb: mockConfig.memory_mb,
+          reclaimed_mb: 0,
+        };
+  mockPushActive = overrides?.push_active ?? false;
+  mockSeq = overrides?.seq ?? 0;
+  mockInstanceStates = overrides?.instance_states
+    ? { ...overrides.instance_states }
+    : Object.fromEntries(
+        (mockConfig.instances ?? []).map((inst) => [
+          inst.id,
+          inst.id === (mockConfig.active_instance_id ?? 'default') ? mockRuntime.state : 'Stopped',
+        ])
+      );
   mockHealth = {
     ready: true,
     cpu_percent: 14.2,
@@ -435,6 +767,14 @@ export function resetMockState(
     capture_file: null,
     primary_interface: 'eth0',
     distro: 'debian13',
+    shell: {
+      default: 'zsh',
+      zsh_installed: true,
+      autosuggestions: true,
+      syntax_highlighting: true,
+      fzf: true,
+      zshrc_configured: true,
+    },
     listening_ports: [
       { protocol: 'tcp', port: 22, process_name: 'sshd', pid: 412, bind_addr: '0.0.0.0' },
       { protocol: 'tcp', port: 80, process_name: 'nginx', pid: 618, bind_addr: '0.0.0.0' },
@@ -487,6 +827,7 @@ export const ipc = {
         uptime_secs: mockHealth.uptime_secs + 2,
       };
     }
+    mockSeq += 1;
     return {
       config: {
         ...mockConfig,
@@ -501,6 +842,10 @@ export const ipc = {
       health: mockRuntime.state === 'Running' ? { ...mockHealth } : null,
       host: buildMockHostMetrics(),
       install_drive: { ...mockInstallDrive },
+      balloon: mockRuntime.state === 'Running' && mockBalloon ? { ...mockBalloon } : null,
+      push_active: mockRuntime.state === 'Running' ? mockPushActive : false,
+      seq: mockSeq,
+      instance_states: { ...mockInstanceStates },
     };
   },
 
@@ -535,7 +880,10 @@ export const ipc = {
     onProgress?: (p: DownloadProgress) => void,
     onLog?: (chunk: ProvisionLogChunk) => void,
     useProxy?: boolean,
-    proxyPort?: number | null
+    proxyPort?: number | null,
+    guestUsername?: string | null,
+    rootPassword?: string | null,
+    customPackages?: string[]
   ): Promise<VmInstance> {
     if (isTauriRuntime()) {
       let unlistenProgress: (() => void) | undefined;
@@ -562,6 +910,9 @@ export const ipc = {
           memoryMb,
           useProxy,
           proxyPort: proxyPort ?? null,
+          guestUsername: guestUsername?.trim() || null,
+          rootPassword: rootPassword || null,
+          customPackages: customPackages && customPackages.length > 0 ? customPackages : null,
         });
       } finally {
         unlistenProgress?.();
@@ -633,18 +984,29 @@ export const ipc = {
     });
     await new Promise((r) => setTimeout(r, 90));
 
+    const existingInstances = mockConfig.instances ?? [];
+    const resolvedName = name.trim() || suggestDefaultInstanceName(distro, existingInstances);
+    const resolvedUser =
+      guestUsername?.trim().toLowerCase() || suggestDefaultGuestUsername(distro, existingInstances);
+    const autoIp =
+      suggestAvailableIpLocal('10.0.2.0/24', existingInstances) ?? '10.0.2.15';
     const inst: VmInstance = {
       id: tempId,
-      name: name.trim() || distro,
+      name: resolvedName,
       distro,
       tier,
       toolkits: [...toolkits],
+      custom_packages: customPackages && customPackages.length > 0 ? [...customPackages] : undefined,
       vcpus,
       memory_mb: memoryMb,
       provisioned: true,
       legacy_prebuilt: false,
       created_at: new Date().toISOString(),
+      guest_username: resolvedUser,
+      network: { ...DEFAULT_VM_NETWORK, guest_ip: autoIp },
     };
+    mockInstanceStates[inst.id] = 'Stopped';
+    mockRootPasswords[inst.id] = rootPassword || 'mock-root-password';
     mockConfig.instances = [...(mockConfig.instances ?? []), inst];
     mockConfig.active_instance_id = inst.id;
     mockConfig.tier = tier;
@@ -693,16 +1055,107 @@ export const ipc = {
       mockConfig.tier = target.tier;
       mockConfig.vcpus = target.vcpus;
       mockConfig.memory_mb = target.memory_mb;
+      const targetState = mockInstanceStates[target.id] ?? 'Stopped';
+      const net = getEffectiveNetwork(target);
       mockRuntime = {
         ...mockRuntime,
         instance_id: target.id,
         distro: target.distro,
         tier: target.tier,
-        state: 'Stopped',
+        state: targetState,
+        network_mode: net.mode,
+        guest_ip: net.mode === 'custom_lan' ? '10.0.2.15' : net.guest_ip,
+        lan_ip: net.mode === 'custom_lan' ? net.guest_ip : null,
       };
       mockInstalledToolkits = new Set(target.toolkits);
     }
     return this.getSnapshot();
+  },
+
+  async startInstance(id: string): Promise<RuntimeState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RuntimeState>('cmd_vm_start_instance', { instanceId: id });
+    }
+    mockInstanceStates[id] = 'Running';
+    if ((mockConfig.active_instance_id ?? 'default') === id) {
+      const target = mockConfig.instances?.find((i) => i.id === id);
+      const net = getEffectiveNetwork(target);
+      mockRuntime = {
+        ...mockRuntime,
+        state: 'Running',
+        network_mode: net.mode,
+        guest_ip: net.mode === 'custom_lan' ? '10.0.2.15' : net.guest_ip,
+        lan_ip: net.mode === 'custom_lan' ? net.guest_ip : null,
+        error_message: null,
+      };
+    }
+    return { ...mockRuntime, instance_id: id, state: 'Running' };
+  },
+
+  async stopInstance(id: string): Promise<RuntimeState> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<RuntimeState>('cmd_vm_stop_instance', { instanceId: id });
+    }
+    mockInstanceStates[id] = 'Stopped';
+    if ((mockConfig.active_instance_id ?? 'default') === id) {
+      mockRuntime = { ...mockRuntime, state: 'Stopped' };
+      mockHealth = { ...mockHealth, desktop_running: false, desktop_mode: 'none', capture_active: false };
+    }
+    return { ...mockRuntime, instance_id: id, state: 'Stopped' };
+  },
+
+  async updateInstanceNetwork(instanceId: string, network: VmNetworkConfig): Promise<VmConfig> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<VmConfig>('cmd_update_instance_network', { instanceId, network });
+    }
+    const instances = mockConfig.instances ?? [];
+    const err = validateNetworkDraft(network, instances, instanceId);
+    if (err) {
+      throw new Error(
+        err.code === 'ip_conflict'
+          ? `IP ${err.conflictIp} is already assigned to VM \`${err.conflictName}\``
+          : `Invalid network configuration: ${err.code}`
+      );
+    }
+    const norm: VmNetworkConfig = {
+      mode: network.mode as NetworkMode,
+      subnet_cidr: network.subnet_cidr.trim(),
+      guest_ip: network.guest_ip.trim(),
+      lan_segment: network.lan_segment.trim() || 'lab-net-1',
+      allow_internet: Boolean(network.allow_internet),
+      mac_address: (network.mac_address ?? '').trim().toLowerCase(),
+    };
+    mockConfig = {
+      ...mockConfig,
+      instances: instances.map((inst) =>
+        inst.id === instanceId ? { ...inst, network: norm } : inst
+      ),
+    };
+    if ((mockConfig.active_instance_id ?? 'default') === instanceId) {
+      mockRuntime = {
+        ...mockRuntime,
+        network_mode: norm.mode,
+        guest_ip: norm.mode === 'custom_lan' ? '10.0.2.15' : norm.guest_ip,
+        lan_ip: norm.mode === 'custom_lan' ? norm.guest_ip : null,
+      };
+    }
+    return { ...mockConfig, instances: [...(mockConfig.instances ?? [])] };
+  },
+
+  async suggestGuestIp(subnetCidr: string, excludeInstanceId?: string): Promise<string> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<string>('cmd_suggest_guest_ip', {
+        subnetCidr,
+        excludeInstanceId: excludeInstanceId ?? null,
+      });
+    }
+    const suggested = suggestAvailableIpLocal(
+      subnetCidr,
+      mockConfig.instances ?? [],
+      excludeInstanceId
+    );
+    if (!suggested) throw new Error(`No free IP available in ${subnetCidr}`);
+    return suggested;
   },
 
   async deleteInstance(id: string): Promise<AppSnapshot> {
@@ -792,6 +1245,8 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke<RuntimeState>('cmd_vm_start');
     }
+    const activeId = mockConfig.active_instance_id ?? 'default';
+    mockInstanceStates[activeId] = 'Running';
     mockRuntime = { ...mockRuntime, state: 'Running', error_message: null };
     return { ...mockRuntime };
   },
@@ -800,6 +1255,8 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke<RuntimeState>('cmd_vm_stop');
     }
+    const activeId = mockConfig.active_instance_id ?? 'default';
+    mockInstanceStates[activeId] = 'Stopped';
     mockRuntime = { ...mockRuntime, state: 'Stopped' };
     mockHealth = { ...mockHealth, desktop_running: false, desktop_mode: 'none', capture_active: false };
     return { ...mockRuntime };
@@ -935,11 +1392,24 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke<DesktopCredentials>('cmd_get_desktop_credentials');
     }
+    const active =
+      mockConfig.instances?.find((i) => i.id === mockConfig.active_instance_id) ??
+      mockConfig.instances?.[0];
+    const activeId = active?.id ?? 'default';
     return {
-      username: 'ntsc',
+      username: active?.guest_username || 'ntsc',
       vnc_password: 'mock-vnc-password',
       rdp_password: 'mock-rdp-password',
+      root_password: mockRootPasswords[activeId] || 'mock-root-password',
     };
+  },
+
+  async updateRootPassword(rootPassword: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<void>('cmd_update_root_password', { rootPassword });
+    }
+    const activeId = mockConfig.active_instance_id ?? mockConfig.instances?.[0]?.id ?? 'default';
+    mockRootPasswords[activeId] = rootPassword;
   },
 
   async execInGuest(command: string): Promise<{ exit_code: number; stdout: string; stderr: string }> {
@@ -1015,6 +1485,27 @@ export const ipc = {
       return tauriInvoke<VmConfig>('cmd_update_resources', { vcpus, memoryMb });
     }
     mockConfig = { ...mockConfig, vcpus, memory_mb: memoryMb };
+    return { ...mockConfig };
+  },
+
+  async updatePerformanceSettings(
+    fastBoot: boolean,
+    closeToTray: boolean,
+    idleReclaim: boolean
+  ): Promise<VmConfig> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<VmConfig>('cmd_update_performance_settings', {
+        fastBoot,
+        closeToTray,
+        idleReclaim,
+      });
+    }
+    mockConfig = {
+      ...mockConfig,
+      fast_boot: fastBoot,
+      close_to_tray: closeToTray,
+      idle_reclaim: idleReclaim,
+    };
     return { ...mockConfig };
   },
 
@@ -1117,12 +1608,36 @@ export const ipc = {
     };
   },
 
-  async installPackages(toolkits: string[]): Promise<PackageInstallResponse> {
+  async searchPackages(query: string, limit = 25): Promise<PackageSearchResponse> {
     if (isTauriRuntime()) {
-      return tauriInvoke<PackageInstallResponse>('cmd_packages_install', { toolkits });
+      return tauriInvoke<PackageSearchResponse>('cmd_packages_search', { query, limit });
+    }
+    const q = query.trim().toLowerCase();
+    const distro = mockRuntime.distro ?? 'debian13';
+    const pkgManager = distro === 'centos_stream9' || distro === 'fedora42' ? 'dnf' : 'apt';
+    const results = MOCK_REPO_PACKAGES.filter(
+      (p) => p.name.toLowerCase().includes(q) || p.summary.toLowerCase().includes(q)
+    )
+      .slice(0, Math.max(1, Math.min(50, limit)))
+      .map((p) => ({
+        ...p,
+        installed: mockInstalledCustomPackages.has(p.name),
+      }));
+    return { distro, pkg_manager: pkgManager, query: query.trim(), results };
+  },
+
+  async installPackages(toolkits: string[], packages: string[] = []): Promise<PackageInstallResponse> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<PackageInstallResponse>('cmd_packages_install', {
+        toolkits,
+        packages,
+      });
     }
     for (const k of toolkits) {
       mockInstalledToolkits.add(k);
+    }
+    for (const p of packages) {
+      mockInstalledCustomPackages.add(p);
     }
     if (toolkits.includes('desktop')) {
       mockConfig.tier = 'desktop';
@@ -1137,11 +1652,15 @@ export const ipc = {
       );
       mockRuntime.tier = 'desktop';
     }
+    const installedAll = Array.from(new Set([...toolkits, ...packages]));
     return {
       exit_code: 0,
-      installed: toolkits,
+      installed: installedAll,
       skipped: [],
-      log: `Installed toolkits: ${toolkits.join(', ')}`,
+      log:
+        packages.length > 0
+          ? `Installed: ${installedAll.join(', ')}`
+          : `Installed toolkits: ${toolkits.join(', ')}`,
     };
   },
 
@@ -1225,14 +1744,14 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke<string>('cmd_open_install_dir');
     }
-    return 'C:\\Users\\Student\\AppData\\Local\\Programs\\NtscVM-Cage';
+    return 'C:\\Users\\Student\\AppData\\Local\\Programs\\Tinsley-VM';
   },
 
   async openReleasesPage(): Promise<void> {
     if (isTauriRuntime()) {
       return tauriInvoke<void>('cmd_open_releases_page');
     }
-    window.open('https://github.com/Asanagl/NtscVM-Cage/releases', '_blank', 'noopener');
+    window.open('https://github.com/Asanagl/Tinsley-VM/releases', '_blank', 'noopener');
   },
 
   async checkForUpdate(): Promise<UpdateCheckResult> {
@@ -1241,11 +1760,11 @@ export const ipc = {
     }
     const base: UpdateCheckResult = {
       status: 'up_to_date',
-      current_version: '0.2.0',
+      current_version: '0.3.0',
       latest_version: null,
       notes: null,
       pub_date: null,
-      releases_url: 'https://github.com/Asanagl/NtscVM-Cage/releases',
+      releases_url: 'https://github.com/Asanagl/Tinsley-VM/releases',
       error: null,
     };
     return mockUpdateCheckOverride ? { ...base, ...mockUpdateCheckOverride } : base;
@@ -1285,9 +1804,30 @@ export const ipc = {
     };
   },
 
-  getPtyWsUrl(runtime: RuntimeState): string | null {
+  async setupZshShell(): Promise<ShellSetupResponse> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<ShellSetupResponse>('cmd_setup_zsh_shell');
+    }
+    const nextShell = {
+      default: 'zsh',
+      zsh_installed: true,
+      autosuggestions: true,
+      syntax_highlighting: true,
+      fzf: true,
+      zshrc_configured: true,
+    };
+    mockHealth = { ...mockHealth, shell: nextShell };
+    return {
+      ok: true,
+      shell: nextShell,
+      log: 'installed zsh zsh-autosuggestions zsh-syntax-highlighting fzf\nwrote ~/.zshrc',
+    };
+  },
+
+  getPtyWsUrl(runtime: RuntimeState, shell?: ShellKind): string | null {
     if (!runtime.agent_port || !runtime.agent_token) return null;
-    return `ws://127.0.0.1:${runtime.agent_port}/v1/pty?token=${encodeURIComponent(runtime.agent_token)}`;
+    const base = `ws://127.0.0.1:${runtime.agent_port}/v1/pty?token=${encodeURIComponent(runtime.agent_token)}`;
+    return shell ? `${base}&shell=${encodeURIComponent(shell)}` : base;
   },
 
   getNoVncWsUrl(runtime: RuntimeState): string | null {

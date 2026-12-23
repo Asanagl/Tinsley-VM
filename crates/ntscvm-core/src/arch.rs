@@ -214,6 +214,17 @@ impl DistroId {
         }
     }
 
+    /// Concise model label used in default naming (`Tinsley-VM-{Model}-{N}`).
+    pub fn model_label(self) -> &'static str {
+        match self {
+            DistroId::Debian13 => "Debian",
+            DistroId::Ubuntu2404 => "Ubuntu",
+            DistroId::CentosStream9 => "CentOS",
+            DistroId::Fedora42 => "Fedora",
+            DistroId::Kali => "Kali",
+        }
+    }
+
     pub fn pkg_manager(self) -> &'static str {
         match self {
             DistroId::Debian13 | DistroId::Ubuntu2404 | DistroId::Kali => "apt",
@@ -296,7 +307,484 @@ impl fmt::Display for ToolkitId {
     }
 }
 
-/// Persistent VM instance metadata for multi-instance management (single active VM at a time).
+pub fn default_legacy_guest_username() -> String {
+    "ntsc".to_string()
+}
+
+/// Default human-readable instance name following `Tinsley-VM-[Model]-[N]`,
+/// picking the smallest `N >= 1` whose name and lowercase Linux username do not collide.
+pub fn default_instance_name(distro: DistroId, existing: &[VmInstance]) -> String {
+    let model = distro.model_label();
+    let idx = next_default_instance_index(distro, existing);
+    format!("Tinsley-VM-{model}-{idx}")
+}
+
+/// Default POSIX-safe Linux username matching `default_instance_name` (lowercase).
+pub fn default_guest_username(distro: DistroId, existing: &[VmInstance]) -> String {
+    let model = distro.model_label().to_ascii_lowercase();
+    let idx = next_default_instance_index(distro, existing);
+    format!("tinsley-vm-{model}-{idx}")
+}
+
+fn next_default_instance_index(distro: DistroId, existing: &[VmInstance]) -> usize {
+    let model = distro.model_label();
+    let model_lower = model.to_ascii_lowercase();
+    let mut n = 1usize;
+    loop {
+        let candidate_name = format!("Tinsley-VM-{model}-{n}");
+        let candidate_user = format!("tinsley-vm-{model_lower}-{n}");
+        let taken = existing.iter().any(|inst| {
+            inst.name.eq_ignore_ascii_case(&candidate_name)
+                || inst.guest_username.eq_ignore_ascii_case(&candidate_user)
+        });
+        if !taken {
+            return n;
+        }
+        n += 1;
+    }
+}
+
+/// Normalize (trim + lowercase ASCII) and validate a POSIX Linux guest username.
+pub fn normalize_and_validate_guest_username(raw: &str) -> CoreResult<String> {
+    let user = raw.trim().to_ascii_lowercase();
+    if user.is_empty() || user.len() > 32 {
+        return Err(CoreError::ConfigError(
+            "guest username must be 1..=32 ASCII characters".into(),
+        ));
+    }
+    let bytes = user.as_bytes();
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0] == b'_';
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !first_ok || !rest_ok {
+        return Err(CoreError::ConfigError(
+            "guest username must match ^[a-z_][a-z0-9_-]{0,31}$".into(),
+        ));
+    }
+    const RESERVED: &[&str] = &[
+        "root",
+        "daemon",
+        "bin",
+        "sys",
+        "sync",
+        "games",
+        "man",
+        "lp",
+        "mail",
+        "news",
+        "uucp",
+        "proxy",
+        "www-data",
+        "backup",
+        "list",
+        "irc",
+        "nobody",
+        "systemd-network",
+        "systemd-resolve",
+        "sshd",
+        "messagebus",
+        "polkitd",
+        "xrdp",
+    ];
+    if RESERVED.contains(&user.as_str()) {
+        return Err(CoreError::ConfigError(format!(
+            "guest username `{user}` is reserved by the Linux system"
+        )));
+    }
+    Ok(user)
+}
+
+/// Validate a password before passing it to `chpasswd` / cloud-init.
+pub fn validate_password_secret(pw: &str) -> CoreResult<()> {
+    if pw.is_empty() || pw.chars().count() > 128 {
+        return Err(CoreError::ConfigError(
+            "password must be 1..=128 characters".into(),
+        ));
+    }
+    if pw.chars().any(|c| {
+        c == '\0' || c == '\r' || c == '\n' || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')
+    }) {
+        return Err(CoreError::ConfigError(
+            "password must not contain null or newline characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Derive a valid lowercase RFC-1123 hostname from an instance display name.
+pub fn derive_guest_hostname(name: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 63 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        fallback.to_ascii_lowercase()
+    } else {
+        trimmed
+    }
+}
+
+/// Validate a single apt/dnf package name against strict safe characters.
+pub fn validate_package_name(raw: &str) -> CoreResult<String> {
+    let pkg = raw.trim();
+    if pkg.is_empty() || pkg.len() > 128 {
+        return Err(CoreError::ConfigError(format!(
+            "package name `{raw}` must be 1..=128 characters"
+        )));
+    }
+    let bytes = pkg.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphanumeric();
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'+' | b'_' | b'-'));
+    if !first_ok || !rest_ok {
+        return Err(CoreError::ConfigError(format!(
+            "invalid package name `{pkg}`: must match ^[A-Za-z0-9][A-Za-z0-9.+_-]{{0,127}}$"
+        )));
+    }
+    Ok(pkg.to_string())
+}
+
+/// Validate and deduplicate a list of custom package names (max 64).
+pub fn normalize_and_validate_packages(pkgs: &[String]) -> CoreResult<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in pkgs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let valid = validate_package_name(trimmed)?;
+        if !out.contains(&valid) {
+            out.push(valid);
+        }
+    }
+    if out.len() > 64 {
+        return Err(CoreError::ConfigError(
+            "at most 64 custom packages may be specified per request".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Network isolation & multi-VM topology mode (VMware-style).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    /// QEMU SLIRP NAT sharing the Windows host IP (customizable private /24 subnet & guest IP).
+    #[default]
+    Nat,
+    /// QEMU SLIRP with `restrict=on` (blocks all guest outbound internet & LAN egress).
+    Sandbox,
+    /// Connects multiple running VMs on a shared localhost L2 virtual switch with static IPs.
+    CustomLan,
+}
+
+impl NetworkMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NetworkMode::Nat => "nat",
+            NetworkMode::Sandbox => "sandbox",
+            NetworkMode::CustomLan => "custom_lan",
+        }
+    }
+}
+
+impl fmt::Display for NetworkMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+fn default_network_subnet_cidr() -> String {
+    SLIRP_SUBNET_CIDR.to_string()
+}
+
+fn default_network_guest_ip() -> String {
+    SLIRP_GUEST_IP.to_string()
+}
+
+fn default_lan_segment() -> String {
+    "lab-net-1".to_string()
+}
+
+/// Per-instance virtual network configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmNetworkConfig {
+    #[serde(default)]
+    pub mode: NetworkMode,
+    #[serde(default = "default_network_subnet_cidr")]
+    pub subnet_cidr: String,
+    #[serde(default = "default_network_guest_ip")]
+    pub guest_ip: String,
+    #[serde(default = "default_lan_segment")]
+    pub lan_segment: String,
+    #[serde(default)]
+    pub allow_internet: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mac_address: String,
+}
+
+impl Default for VmNetworkConfig {
+    fn default() -> Self {
+        Self {
+            mode: NetworkMode::Nat,
+            subnet_cidr: default_network_subnet_cidr(),
+            guest_ip: default_network_guest_ip(),
+            lan_segment: default_lan_segment(),
+            allow_internet: false,
+            mac_address: String::new(),
+        }
+    }
+}
+
+/// Network configuration payload injected to Guest Agent via QEMU `fw_cfg`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FwCfgNetwork {
+    pub mode: NetworkMode,
+    pub primary_subnet_cidr: String,
+    pub primary_ip: String,
+    pub primary_gateway: String,
+    pub primary_dns: String,
+    pub primary_mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_subnet_cidr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_mac: Option<String>,
+}
+
+/// Validate that `cidr` is a strict RFC1918 private IPv4 `/24` (`a.b.c.0/24`) and return `[a, b, c]`.
+pub fn parse_private_ipv4_slash24(cidr: &str) -> CoreResult<[u8; 3]> {
+    let trimmed = cidr.trim();
+    let Some((ip_str, prefix_str)) = trimmed.split_once('/') else {
+        return Err(CoreError::ConfigError(format!(
+            "invalid subnet CIDR `{trimmed}`: expected RFC1918 /24 such as 10.0.2.0/24"
+        )));
+    };
+    if prefix_str != "24" {
+        return Err(CoreError::ConfigError(format!(
+            "invalid subnet CIDR `{trimmed}`: only /24 subnets are supported"
+        )));
+    }
+    let ip: std::net::Ipv4Addr = ip_str.parse().map_err(|_| {
+        CoreError::ConfigError(format!(
+            "invalid subnet IPv4 address `{ip_str}` in `{trimmed}`"
+        ))
+    })?;
+    let octets = ip.octets();
+    if octets[3] != 0 {
+        return Err(CoreError::ConfigError(format!(
+            "invalid subnet CIDR `{trimmed}`: network address must end in .0/24"
+        )));
+    }
+    let is_rfc1918 = octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168);
+    if !is_rfc1918 {
+        return Err(CoreError::ConfigError(format!(
+            "subnet `{trimmed}` must be an RFC1918 private range (10.x.x.0/24, 172.16-31.x.0/24, or 192.168.x.0/24)"
+        )));
+    }
+    Ok([octets[0], octets[1], octets[2]])
+}
+
+/// Derive QEMU SLIRP host gateway (`.2`) and DNS server (`.3`) for a validated `/24` subnet.
+pub fn derive_subnet_gateway_dns(cidr: &str) -> CoreResult<(String, String)> {
+    let [a, b, c] = parse_private_ipv4_slash24(cidr)?;
+    Ok((format!("{a}.{b}.{c}.2"), format!("{a}.{b}.{c}.3")))
+}
+
+/// Validate a virtual LAN segment identifier (`^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$`).
+pub fn validate_lan_segment(raw: &str) -> CoreResult<String> {
+    let seg = raw.trim();
+    if seg.is_empty() || seg.len() > 32 {
+        return Err(CoreError::ConfigError(
+            "LAN segment name must be 1..=32 ASCII characters".into(),
+        ));
+    }
+    let bytes = seg.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphanumeric();
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-');
+    if !first_ok || !rest_ok {
+        return Err(CoreError::ConfigError(format!(
+            "invalid LAN segment `{seg}`: must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,31}}$"
+        )));
+    }
+    Ok(seg.to_string())
+}
+
+/// Normalize and validate an optional unicast colon-separated MAC address (`xx:xx:xx:xx:xx:xx`).
+pub fn normalize_and_validate_mac(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2) {
+        return Err(CoreError::ConfigError(format!(
+            "invalid MAC address `{trimmed}`: expected xx:xx:xx:xx:xx:xx"
+        )));
+    }
+    let mut octets = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        octets[i] = u8::from_str_radix(part, 16).map_err(|_| {
+            CoreError::ConfigError(format!("invalid hex octet `{part}` in MAC `{trimmed}`"))
+        })?;
+    }
+    if (octets[0] & 1) != 0 {
+        return Err(CoreError::ConfigError(format!(
+            "MAC address `{trimmed}` must be unicast (first octet must be even)"
+        )));
+    }
+    if octets == [0, 0, 0, 0, 0, 0] || octets == [0xff; 6] {
+        return Err(CoreError::ConfigError(format!(
+            "MAC address `{trimmed}` cannot be all-zero or broadcast"
+        )));
+    }
+    Ok(format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        octets[0], octets[1], octets[2], octets[3], octets[4], octets[5]
+    ))
+}
+
+/// Validate and normalize a `VmNetworkConfig`.
+pub fn validate_vm_network_config(net: &VmNetworkConfig) -> CoreResult<VmNetworkConfig> {
+    let [a, b, c] = parse_private_ipv4_slash24(&net.subnet_cidr)?;
+    let normalized_cidr = format!("{a}.{b}.{c}.0/24");
+    let ip_str = net.guest_ip.trim();
+    let ip: std::net::Ipv4Addr = ip_str
+        .parse()
+        .map_err(|_| CoreError::ConfigError(format!("invalid guest IPv4 address `{ip_str}`")))?;
+    let octets = ip.octets();
+    if [octets[0], octets[1], octets[2]] != [a, b, c] {
+        return Err(CoreError::ConfigError(format!(
+            "guest IP `{ip}` is outside subnet `{normalized_cidr}`"
+        )));
+    }
+    if octets[3] < 4 || octets[3] > 254 {
+        return Err(CoreError::ConfigError(format!(
+            "guest IP `{ip}` host octet must be between 4 and 254 (.0-.3 and .255 are reserved)"
+        )));
+    }
+    let seg_raw = if net.lan_segment.trim().is_empty() {
+        default_lan_segment()
+    } else {
+        net.lan_segment.clone()
+    };
+    let lan_segment = validate_lan_segment(&seg_raw)?;
+    let mac_address = normalize_and_validate_mac(&net.mac_address)?;
+    Ok(VmNetworkConfig {
+        mode: net.mode,
+        subnet_cidr: normalized_cidr,
+        guest_ip: ip.to_string(),
+        lan_segment,
+        allow_internet: net.allow_internet,
+        mac_address,
+    })
+}
+
+/// Derive a deterministic locally-administered unicast MAC address from `(scope, instance_id)`.
+pub fn derive_deterministic_mac(scope: &str, instance_id: &str, third_octet: u8) -> [u8; 6] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(scope.as_bytes());
+    hasher.update(b":");
+    hasher.update(instance_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut last = digest[2];
+    if [third_octet, digest[0], digest[1], last] == [0x00, 0x12, 0x34, 0x56] {
+        last ^= 0x01;
+    }
+    [0x52, 0x54, third_octet, digest[0], digest[1], last]
+}
+
+fn format_mac(mac: [u8; 6]) -> String {
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
+/// Resolve primary (`eth0`) MAC for an instance, preserving legacy `52:54:00:12:34:56`
+/// for default `10.0.2.0/24` + `10.0.2.15` configs so existing fastboot profiles stay intact.
+pub fn effective_primary_mac(instance_id: &str, net: &VmNetworkConfig) -> String {
+    if !net.mac_address.trim().is_empty()
+        && let Ok(norm) = normalize_and_validate_mac(&net.mac_address)
+    {
+        return norm;
+    }
+    if net.mode != NetworkMode::CustomLan
+        && net.subnet_cidr.trim() == SLIRP_SUBNET_CIDR
+        && net.guest_ip.trim() == SLIRP_GUEST_IP
+    {
+        return "52:54:00:12:34:56".to_string();
+    }
+    format_mac(derive_deterministic_mac("primary", instance_id, 0x00))
+}
+
+/// Resolve secondary virtual LAN (`eth1`) MAC bytes and formatted string.
+pub fn effective_lan_mac(instance_id: &str) -> ([u8; 6], String) {
+    let bytes = derive_deterministic_mac("lan", instance_id, 0x01);
+    (bytes, format_mac(bytes))
+}
+
+/// Return the first other VM instance whose configured `guest_ip` collides with `candidate`.
+pub fn check_instance_ip_conflict<'a>(
+    instances: &'a [VmInstance],
+    target_id: &str,
+    candidate: &VmNetworkConfig,
+) -> Option<&'a VmInstance> {
+    let target_ip = candidate.guest_ip.trim();
+    instances
+        .iter()
+        .find(|inst| inst.id != target_id && inst.network.guest_ip.trim() == target_ip)
+}
+
+/// Pick the first unoccupied host IPv4 address inside a validated RFC1918 `/24` subnet.
+pub fn suggest_available_guest_ip(
+    subnet_cidr: &str,
+    instances: &[VmInstance],
+    exclude_instance_id: Option<&str>,
+) -> CoreResult<String> {
+    let [a, b, c] = parse_private_ipv4_slash24(subnet_cidr)?;
+    let used: std::collections::HashSet<&str> = instances
+        .iter()
+        .filter(|inst| exclude_instance_id != Some(inst.id.as_str()))
+        .map(|inst| inst.network.guest_ip.trim())
+        .collect();
+    let order: Vec<u8> = if [a, b, c] == [10, 0, 2] {
+        (15u8..=254).chain(10u8..=14).chain(4u8..=9).collect()
+    } else {
+        (10u8..=254).chain(4u8..=9).collect()
+    };
+    for octet in order {
+        let candidate = format!("{a}.{b}.{c}.{octet}");
+        if !used.contains(candidate.as_str()) {
+            return Ok(candidate);
+        }
+    }
+    Err(CoreError::ConfigError(format!(
+        "no unoccupied host IP addresses remain in subnet `{a}.{b}.{c}.0/24`"
+    )))
+}
+
+/// Persistent VM instance metadata for multi-instance management (supports concurrent VMs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmInstance {
     pub id: String,
@@ -307,6 +795,8 @@ pub struct VmInstance {
     pub tier: ImageTier,
     #[serde(default)]
     pub toolkits: Vec<ToolkitId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_packages: Vec<String>,
     #[serde(default = "default_vcpus")]
     pub vcpus: u32,
     #[serde(default = "default_memory_mb")]
@@ -317,6 +807,44 @@ pub struct VmInstance {
     pub legacy_prebuilt: bool,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default = "default_legacy_guest_username")]
+    pub guest_username: String,
+    #[serde(default)]
+    pub network: VmNetworkConfig,
+}
+
+impl VmInstance {
+    /// Return the instance's validated Linux username, falling back to `"ntsc"` for legacy entries.
+    pub fn effective_guest_username(&self) -> &str {
+        let u = self.guest_username.trim();
+        if u.is_empty() { "ntsc" } else { u }
+    }
+}
+
+/// VM boot mode for launch telemetry and fallback tracking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BootMode {
+    Direct,
+    #[default]
+    Firmware,
+}
+
+/// Virtio-balloon memory reclamation snapshot (all values in MiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BalloonState {
+    pub configured_mb: u64,
+    pub actual_mb: u64,
+    pub reclaimed_mb: u64,
+}
+
+/// High-level change event categories emitted by `VmManager::subscribe()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VmEventKind {
+    Runtime,
+    Health,
+    Balloon,
 }
 
 /// QEMU hypervisor acceleration backend (`plan.md` §3, §7.1, §7.3).
@@ -485,12 +1013,18 @@ impl PortForwardRule {
 
     /// Format HMP `hostfwd_add` command (`hostfwd_add net0 tcp:127.0.0.1:8080-:80`).
     pub fn to_qmp_hostfwd_add(&self, netdev_id: &str) -> String {
+        self.to_qmp_hostfwd_add_for(netdev_id, "")
+    }
+
+    /// Format HMP `hostfwd_add` command targeting an explicit guest IP when provided.
+    pub fn to_qmp_hostfwd_add_for(&self, netdev_id: &str, guest_ip: &str) -> String {
         format!(
-            "hostfwd_add {} {}:{}:{}-:{}",
+            "hostfwd_add {} {}:{}:{}-{}:{}",
             netdev_id,
             self.protocol.as_str(),
             self.bind_addr,
             self.host_port,
+            guest_ip.trim(),
             self.guest_port
         )
     }
@@ -508,11 +1042,17 @@ impl PortForwardRule {
 
     /// Format `-netdev user,...,hostfwd=...` boot flag fragment.
     pub fn to_qemu_hostfwd_arg(&self) -> String {
+        self.to_qemu_hostfwd_arg_for("")
+    }
+
+    /// Format `-netdev user,...,hostfwd=...` targeting an explicit guest IP when provided.
+    pub fn to_qemu_hostfwd_arg_for(&self, guest_ip: &str) -> String {
         format!(
-            "hostfwd={}:{}:{}-:{}",
+            "hostfwd={}:{}:{}-{}:{}",
             self.protocol.as_str(),
             self.bind_addr,
             self.host_port,
+            guest_ip.trim(),
             self.guest_port
         )
     }
@@ -620,6 +1160,12 @@ pub struct VmConfig {
     pub import_host_ssh_keys: bool,
     #[serde(default, alias = "customSshPublicKeys")]
     pub custom_ssh_public_keys: Vec<String>,
+    #[serde(default = "default_true", alias = "fastBoot")]
+    pub fast_boot: bool,
+    #[serde(default = "default_true", alias = "closeToTray")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true", alias = "idleReclaim")]
+    pub idle_reclaim: bool,
 }
 
 impl Default for VmConfig {
@@ -649,6 +1195,9 @@ impl VmConfig {
             instances: Vec::new(),
             import_host_ssh_keys: true,
             custom_ssh_public_keys: Vec::new(),
+            fast_boot: true,
+            close_to_tray: true,
+            idle_reclaim: true,
         }
     }
 
@@ -704,6 +1253,18 @@ pub struct RuntimeState {
     pub provisioning_stage: Option<String>,
     #[serde(default)]
     pub active_forwards: Vec<PortForwardRule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_mode: Option<BootMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_channel_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_mode: Option<NetworkMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ip: Option<String>,
 }
 
 impl RuntimeState {
@@ -738,8 +1299,14 @@ pub struct FwCfgPayload {
     pub vnc_password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rdp_password: Option<String>,
+    #[serde(default = "default_legacy_guest_username")]
+    pub guest_username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_password: Option<String>,
     #[serde(default)]
     pub distro: DistroId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<FwCfgNetwork>,
 }
 
 // ---------------------------------------------------------------------------
@@ -839,6 +1406,8 @@ pub struct HealthSnapshot {
     pub primary_interface: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distro: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<ShellStatus>,
     #[serde(default)]
     pub listening_ports: Vec<DetectedPort>,
 }
@@ -877,6 +1446,7 @@ impl HealthSnapshot {
                 wire.network.interface.clone()
             },
             distro: wire.distro.clone(),
+            shell: wire.shell.clone(),
             listening_ports: wire.listening_ports.clone(),
         }
     }
@@ -903,6 +1473,14 @@ pub struct AppSnapshot {
     pub host: Option<HostMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_drive: Option<InstallDriveInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub balloon: Option<BalloonState>,
+    #[serde(default)]
+    pub push_active: bool,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub instance_states: HashMap<String, VmState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1039,8 +1617,33 @@ pub struct AgentHealthzWire {
     pub capture: AgentCaptureState,
     #[serde(default)]
     pub distro: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<ShellStatus>,
     #[serde(default)]
     pub listening_ports: Vec<DetectedPort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellStatus {
+    pub default: String,
+    #[serde(default)]
+    pub zsh_installed: bool,
+    #[serde(default)]
+    pub autosuggestions: bool,
+    #[serde(default)]
+    pub syntax_highlighting: bool,
+    #[serde(default)]
+    pub fzf: bool,
+    #[serde(default)]
+    pub zshrc_configured: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellSetupResponse {
+    pub ok: bool,
+    pub shell: ShellStatus,
+    #[serde(default)]
+    pub log: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1063,7 +1666,28 @@ pub struct PackageCatalogResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageInstallRequest {
+    #[serde(default)]
     pub toolkits: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packages: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSearchItem {
+    pub name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageSearchResponse {
+    pub distro: String,
+    pub pkg_manager: String,
+    pub query: String,
+    #[serde(default)]
+    pub results: Vec<PackageSearchItem>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1219,7 +1843,7 @@ pub enum CoreError {
         action: String,
     },
 
-    #[error("another NtscVM-Cage instance is already running: {0}")]
+    #[error("another Tinsley-VM instance is already running: {0}")]
     InstanceLocked(String),
 
     #[error("environment preflight check failed: {0}")]
@@ -1307,10 +1931,13 @@ pub trait AgentTransport: Send + Sync {
     async fn capture_start(&self, req: &CaptureStartRequest) -> CoreResult<CaptureStartResponse>;
     async fn capture_stop(&self) -> CoreResult<CaptureStopResponse>;
     async fn package_catalog(&self) -> CoreResult<PackageCatalogResponse>;
+    async fn search_packages(&self, query: &str, limit: u16) -> CoreResult<PackageSearchResponse>;
     async fn install_packages(
         &self,
         req: &PackageInstallRequest,
     ) -> CoreResult<PackageInstallResponse>;
+    async fn set_root_password(&self, password: &str) -> CoreResult<()>;
+    async fn setup_zsh_shell(&self) -> CoreResult<ShellSetupResponse>;
     fn pty_ws_url(&self, cols: u16, rows: u16) -> String;
 }
 
@@ -1348,6 +1975,74 @@ mod tests {
         // Invalid direct jumps
         assert!(!VmState::Uninitialized.can_transition_to(VmState::Running));
         assert!(!VmState::Running.can_transition_to(VmState::Resetting));
+    }
+
+    #[test]
+    fn default_naming_and_credential_validation_rules() {
+        let mut existing: Vec<VmInstance> = Vec::new();
+        assert_eq!(
+            default_instance_name(DistroId::Kali, &existing),
+            "Tinsley-VM-Kali-1"
+        );
+        assert_eq!(
+            default_guest_username(DistroId::Kali, &existing),
+            "tinsley-vm-kali-1"
+        );
+        existing.push(VmInstance {
+            id: "k1".into(),
+            name: "Tinsley-VM-Kali-1".into(),
+            distro: DistroId::Kali,
+            tier: ImageTier::Base,
+            toolkits: vec![],
+            custom_packages: vec![],
+            vcpus: 2,
+            memory_mb: 1536,
+            provisioned: true,
+            legacy_prebuilt: false,
+            created_at: String::new(),
+            guest_username: "tinsley-vm-kali-1".into(),
+            network: VmNetworkConfig::default(),
+        });
+        assert_eq!(
+            default_instance_name(DistroId::Kali, &existing),
+            "Tinsley-VM-Kali-2"
+        );
+        assert_eq!(
+            default_guest_username(DistroId::Kali, &existing),
+            "tinsley-vm-kali-2"
+        );
+
+        assert_eq!(
+            normalize_and_validate_packages(&[
+                " htop ".into(),
+                "g++".into(),
+                "htop".into(),
+                "".into(),
+            ])
+            .unwrap(),
+            vec!["htop", "g++"]
+        );
+        assert!(validate_package_name("-o").is_err());
+        assert!(validate_package_name("htop;rm").is_err());
+        assert!(validate_package_name("../pkg").is_err());
+        assert_eq!(
+            default_instance_name(DistroId::Debian13, &existing),
+            "Tinsley-VM-Debian-1"
+        );
+        assert_eq!(
+            normalize_and_validate_guest_username("  Alice_01 ").unwrap(),
+            "alice_01"
+        );
+        assert!(normalize_and_validate_guest_username("root").is_err());
+        assert!(normalize_and_validate_guest_username("1bad").is_err());
+        assert!(normalize_and_validate_guest_username("a;rm -rf").is_err());
+        assert!(validate_password_secret("S3cure!Pass").is_ok());
+        assert!(validate_password_secret("").is_err());
+        assert!(validate_password_secret("bad\nroot:x").is_err());
+        assert_eq!(
+            derive_guest_hostname("Tinsley-VM-Kali-1", "tinsley-vm"),
+            "tinsley-vm-kali-1"
+        );
     }
 
     #[test]
@@ -1454,5 +2149,118 @@ mod tests {
         assert!(make("").is_lan_exposed());
         assert!(make("   ").is_lan_exposed());
         assert!(make("127.0.0.1,guestfwd=tcp:10.0.2.100:80").is_lan_exposed());
+    }
+
+    #[test]
+    fn network_validation_mac_derivation_and_ip_suggestion() {
+        assert_eq!(
+            parse_private_ipv4_slash24("10.0.2.0/24").unwrap(),
+            [10, 0, 2]
+        );
+        assert_eq!(
+            parse_private_ipv4_slash24("172.16.10.0/24").unwrap(),
+            [172, 16, 10]
+        );
+        assert_eq!(
+            parse_private_ipv4_slash24("192.168.50.0/24").unwrap(),
+            [192, 168, 50]
+        );
+        assert!(parse_private_ipv4_slash24("8.8.8.0/24").is_err());
+        assert!(parse_private_ipv4_slash24("10.0.2.1/24").is_err());
+        assert!(parse_private_ipv4_slash24("10.0.2.0/16").is_err());
+        assert!(parse_private_ipv4_slash24("172.32.0.0/24").is_err());
+        assert_eq!(
+            derive_subnet_gateway_dns("192.168.50.0/24").unwrap(),
+            ("192.168.50.2".into(), "192.168.50.3".into())
+        );
+
+        let valid = VmNetworkConfig {
+            mode: NetworkMode::Sandbox,
+            subnet_cidr: "192.168.50.0/24".into(),
+            guest_ip: "192.168.50.20".into(),
+            lan_segment: " lab_1 ".into(),
+            allow_internet: false,
+            mac_address: "52:54:00:AB:CD:EF".into(),
+        };
+        let norm = validate_vm_network_config(&valid).unwrap();
+        assert_eq!(norm.lan_segment, "lab_1");
+        assert_eq!(norm.mac_address, "52:54:00:ab:cd:ef");
+
+        // Reserved gateway/DNS/broadcast/out-of-subnet rejected
+        for bad_ip in [
+            "192.168.50.0",
+            "192.168.50.1",
+            "192.168.50.2",
+            "192.168.50.3",
+            "192.168.50.255",
+            "10.0.2.15",
+        ] {
+            let bad = VmNetworkConfig {
+                guest_ip: bad_ip.into(),
+                ..norm.clone()
+            };
+            assert!(
+                validate_vm_network_config(&bad).is_err(),
+                "expected {bad_ip} to fail"
+            );
+        }
+        assert!(normalize_and_validate_mac("53:54:00:11:22:33").is_err()); // multicast
+        assert!(normalize_and_validate_mac("00:00:00:00:00:00").is_err());
+        assert!(validate_lan_segment("bad segment;").is_err());
+
+        // Legacy default preserves 52:54:00:12:34:56; custom IP/mode derives distinct unicast MAC
+        assert_eq!(
+            effective_primary_mac("default", &VmNetworkConfig::default()),
+            "52:54:00:12:34:56"
+        );
+        let custom_mac = effective_primary_mac("inst-a", &norm);
+        assert_ne!(custom_mac, "52:54:00:12:34:56");
+        let (_, lan_mac) = effective_lan_mac("inst-a");
+        assert!(lan_mac.starts_with("52:54:01:"));
+
+        let instances = vec![
+            VmInstance {
+                id: "a".into(),
+                name: "VM-A".into(),
+                distro: DistroId::Debian13,
+                tier: ImageTier::Base,
+                toolkits: vec![],
+                custom_packages: vec![],
+                vcpus: 2,
+                memory_mb: 1536,
+                provisioned: true,
+                legacy_prebuilt: false,
+                created_at: String::new(),
+                guest_username: "ntsc".into(),
+                network: VmNetworkConfig::default(),
+            },
+            VmInstance {
+                id: "b".into(),
+                name: "VM-B".into(),
+                distro: DistroId::Kali,
+                tier: ImageTier::Base,
+                toolkits: vec![],
+                custom_packages: vec![],
+                vcpus: 2,
+                memory_mb: 1536,
+                provisioned: true,
+                legacy_prebuilt: false,
+                created_at: String::new(),
+                guest_username: "ntsc".into(),
+                network: VmNetworkConfig {
+                    guest_ip: "10.0.2.16".into(),
+                    ..VmNetworkConfig::default()
+                },
+            },
+        ];
+        assert_eq!(
+            suggest_available_guest_ip("10.0.2.0/24", &instances, None).unwrap(),
+            "10.0.2.17"
+        );
+        assert_eq!(
+            check_instance_ip_conflict(&instances, "b", &VmNetworkConfig::default())
+                .map(|i| i.id.as_str()),
+            Some("a")
+        );
     }
 }

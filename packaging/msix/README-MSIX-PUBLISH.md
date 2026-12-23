@@ -1,9 +1,9 @@
-# NtscVM-Cage MSIX Packaging & Microsoft Store Publishing Guide
+# Tinsley-VM MSIX Packaging & Microsoft Store Publishing Guide
 
-NtscVM-Cage ships two first-class Windows packaging formats:
+Tinsley-VM ships two first-class Windows packaging formats:
 
-1. **Per-User NSIS Setup (`*-setup.exe`)** — standalone installer (`installMode: "currentUser"`, `%LOCALAPPDATA%\Programs\NtscVM-Cage`) built via `pnpm --dir app/ui exec tauri build --bundles nsis`.
-2. **MSIX Package (`NtscVM-Cage_<ver>_x64.msix`)** — modern Windows 10 (22H2+) / Windows 11 package built via `cargo xtask package-msix` using the Windows 10/11 SDK `makeappx.exe` and `packaging/msix/AppxManifest.xml.tpl`.
+1. **Per-User NSIS Setup (`*-setup.exe`)** — standalone installer (`installMode: "currentUser"`, `%LOCALAPPDATA%\Programs\Tinsley-VM`) built via `pnpm --dir app/ui exec tauri build --bundles nsis`.
+2. **MSIX Package (`Tinsley-VM_<ver>_x64.msix`)** — modern Windows 10 (22H2+) / Windows 11 package built via `cargo xtask package-msix` using the Windows 10/11 SDK `makeappx.exe` and `packaging/msix/AppxManifest.xml.tpl`.
 
 ---
 
@@ -12,14 +12,14 @@ NtscVM-Cage ships two first-class Windows packaging formats:
 On Windows 11 systems with **Smart App Control (SAC)** enabled in Enforce mode, unsigned standalone executables — and any unsigned child binaries they spawn (such as `qemu-system-x86_64.exe` and `qemu-img.exe`) — can be blocked unless signed by a trusted certificate.
 
 MSIX provides **whole-package BlockMap signing**:
-- During `makeappx.exe pack`, every file inside the package (`NtscVM-Cage.exe`, `ntscvm.exe`, `runtime\qemu\qemu-system-x86_64.exe`, `runtime\qemu\qemu-img.exe`, and all QEMU `.dll` dependencies) is hashed in 64 KiB blocks into `AppxBlockMap.xml`.
+- During `makeappx.exe pack`, every file inside the package (`Tinsley-VM.exe`, `ntscvm.exe`, `runtime\qemu\qemu-system-x86_64.exe`, `runtime\qemu\qemu-img.exe`, and all QEMU `.dll` dependencies) is hashed in 64 KiB blocks into `AppxBlockMap.xml`.
 - When the `.msix` is signed (either automatically by **Microsoft Store** at zero certificate cost, or locally with `signtool.exe`), `AppxSignature.p7x` signs the entire `AppxBlockMap.xml`.
-- The Windows kernel (`ci.dll` / `AppXDeploymentServer`) validates the BlockMap integrity of every bundled binary inside `C:\Program Files\WindowsApps\<PackageFullName>\` at launch, trusting `NtscVM-Cage.exe`, `ntscvm.exe`, and `qemu-system-x86_64.exe` under Windows 11 Smart App Control without needing to modify upstream QEMU PE headers.
+- The Windows kernel (`ci.dll` / `AppXDeploymentServer`) validates the BlockMap integrity of every bundled binary inside `C:\Program Files\WindowsApps\<PackageFullName>\` at launch, trusting `Tinsley-VM.exe`, `ntscvm.exe`, and `qemu-system-x86_64.exe` under Windows 11 Smart App Control without needing to modify upstream QEMU PE headers.
 
 ### Architectural Design for MSIX Compatibility
 
 `AppxManifest.xml.tpl` is specifically engineered for local virtualization workloads:
-- **`runFullTrust` + `Windows.FullTrustApplication`**: Allows `NtscVM-Cage.exe` and `ntscvm.exe` to access Windows Hypervisor Platform (`WinHvPlatform.dll` / WHPX), Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), Named Mutexes, and loopback SLIRP sockets.
+- **`runFullTrust` + `Windows.FullTrustApplication`**: Allows `Tinsley-VM.exe` and `ntscvm.exe` to access Windows Hypervisor Platform (`WinHvPlatform.dll` / WHPX), Windows Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), Named Mutexes, and loopback SLIRP sockets.
 - **VFS & Registry Write Virtualization Disabled**:
   ```xml
   <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
@@ -36,7 +36,7 @@ When publishing through **Microsoft Partner Center**, you **DO NOT** need to pur
 
 ### Step 1: Retrieve Product Identity from Partner Center
 
-1. Sign in to [Microsoft Partner Center](https://partner.microsoft.com/dashboard) and reserve your app name (e.g., `NtscVM-Cage`).
+1. Sign in to [Microsoft Partner Center](https://partner.microsoft.com/dashboard) and reserve your app name (e.g., `Tinsley-VM`).
 2. Navigate to **Product management → Product identity** and copy the exact values assigned to your account:
    - **Package/Identity/Name** (e.g., `12345YourStudio.NtscVMCage`)
    - **Package/Identity/Publisher** (e.g., `CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`)
@@ -52,18 +52,18 @@ Ensure release binaries (`app/src-tauri/target/release/ntscvm-cage.exe` and `tar
 cargo xtask package-msix `
   --identity-name "12345YourStudio.NtscVMCage" `
   --publisher "CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX" `
-  --display-name "NtscVM-Cage" `
+  --display-name "Tinsley-VM" `
   --publisher-display-name "YourStudio"
 ```
 
 This outputs an unsigned, Store-ready package at:
-`target\bundle\msix\NtscVM-Cage_0.1.0_x64.msix`
+`target\bundle\msix\Tinsley-VM_0.3.0_x64.msix`
 
 ### Step 3: Submit in Partner Center
 
-1. In Partner Center, open a new submission and upload `target\bundle\msix\NtscVM-Cage_0.1.0_x64.msix` under **Packages**.
+1. In Partner Center, open a new submission and upload `target\bundle\msix\Tinsley-VM_0.3.0_x64.msix` under **Packages**.
 2. Because `AppxManifest.xml` declares `<rescap:Capability Name="runFullTrust" />` and `<rescap:Capability Name="unvirtualizedResources" />`, fill in the short **Restricted capability justification** box in Submission Options:
-   > *"NtscVM-Cage is a local Linux computer networking lab manager for Windows desktop education. It requires `runFullTrust` to invoke its bundled open-source QEMU hypervisor (`qemu-system-x86_64.exe`) using Windows Hypervisor Platform (WHPX) and Win32 Job Objects, and `unvirtualizedResources` so large `.qcow2` virtual disk files in `%USERPROFILE%\.ntscvm-cage` write directly to NTFS without MSIX VFS copy-on-write overhead."*
+   > *"Tinsley-VM is a local Linux computer networking lab manager for Windows desktop education. It requires `runFullTrust` to invoke its bundled open-source QEMU hypervisor (`qemu-system-x86_64.exe`) using Windows Hypervisor Platform (WHPX) and Win32 Job Objects, and `unvirtualizedResources` so large `.qcow2` virtual disk files in `%USERPROFILE%\.ntscvm-cage` write directly to NTFS without MSIX VFS copy-on-write overhead."*
 3. Complete Store listings/screenshots and click **Submit to the Store**.
 
 ---
@@ -104,6 +104,6 @@ For local testing on a Windows 10/11 development PC:
    ```
 3. Install the MSIX package:
    ```powershell
-   Add-AppxPackage -Path "target\bundle\msix\NtscVM-Cage_0.1.0_x64.msix"
+   Add-AppxPackage -Path "target\bundle\msix\Tinsley-VM_0.3.0_x64.msix"
    ```
-4. Launch **NtscVM-Cage** from the Start Menu or run `ntscvm doctor` directly in Windows Terminal!
+4. Launch **Tinsley-VM** from the Start Menu or run `ntscvm doctor` directly in Windows Terminal!

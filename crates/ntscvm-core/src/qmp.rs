@@ -486,19 +486,52 @@ impl QmpClient {
         Ok(status)
     }
 
+    /// Query current guest memory allocation reported by `virtio-balloon-pci` (in bytes).
+    pub async fn query_balloon(&self) -> CoreResult<u64> {
+        let ret = self.execute("query-balloon", None).await?;
+        ret.get("actual")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| CoreError::QmpError(format!("missing `actual` in query-balloon: {ret}")))
+    }
+
+    /// Request the guest `virtio-balloon-pci` target memory size (in bytes).
+    pub async fn balloon(&self, bytes: u64) -> CoreResult<()> {
+        self.execute("balloon", Some(json!({ "value": bytes })))
+            .await?;
+        Ok(())
+    }
+
     /// Dynamically add a SLIRP port forwarding rule via QMP `hostfwd_add`.
     ///
     /// Checks host port availability before sending the command to QEMU, and treats any
     /// non-empty HMP diagnostic output from QEMU as an error.
     pub async fn hostfwd_add(&self, rule: &PortForwardRule) -> CoreResult<()> {
+        self.hostfwd_add_for_guest(rule, "").await
+    }
+
+    /// Dynamically add a SLIRP port forwarding rule targeting an explicit guest IP.
+    pub async fn hostfwd_add_for_guest(
+        &self,
+        rule: &PortForwardRule,
+        guest_ip: &str,
+    ) -> CoreResult<()> {
         check_host_port_available(rule.protocol, &rule.bind_addr, rule.host_port)?;
-        self.hostfwd_add_unchecked(rule).await
+        self.hostfwd_add_unchecked_for_guest(rule, guest_ip).await
     }
 
     /// Dynamically add a SLIRP port forwarding rule without pre-probing the host socket.
     pub async fn hostfwd_add_unchecked(&self, rule: &PortForwardRule) -> CoreResult<()> {
+        self.hostfwd_add_unchecked_for_guest(rule, "").await
+    }
+
+    /// Dynamically add a SLIRP port forwarding rule targeting an explicit guest IP without pre-probing.
+    pub async fn hostfwd_add_unchecked_for_guest(
+        &self,
+        rule: &PortForwardRule,
+        guest_ip: &str,
+    ) -> CoreResult<()> {
         crate::config::validate_bind_addr(&rule.bind_addr)?;
-        let cmd = rule.to_qmp_hostfwd_add(&self.netdev_id);
+        let cmd = rule.to_qmp_hostfwd_add_for(&self.netdev_id, guest_ip);
         let output = self.human_monitor_command(&cmd).await?;
         let trimmed = output.trim();
         if !trimmed.is_empty() {
@@ -525,12 +558,7 @@ impl QmpClient {
         crate::config::validate_bind_addr(&rule.bind_addr)?;
         let cmd = rule.to_qmp_hostfwd_remove(&self.netdev_id);
         let output = self.human_monitor_command(&cmd).await?;
-        let trimmed = output.trim();
-        if !trimmed.is_empty() {
-            return Err(CoreError::QmpError(format!(
-                "`{cmd}` rejected by QEMU SLIRP: {trimmed}"
-            )));
-        }
+        parse_hostfwd_remove_output(&cmd, &output)?;
 
         let mut forwards = self.active_forwards.write().await;
         forwards.retain(|existing| {
@@ -592,6 +620,29 @@ impl PortForwarder for QmpClient {
 // Unit Tests with Mock Async TCP QMP Server
 // ---------------------------------------------------------------------------
 
+/// Parse HMP output from QEMU `hostfwd_remove`, accepting empty responses,
+/// QEMU 11.x confirmation strings (`"... removed"`), and idempotent
+/// absent-rule responses (`"host forwarding rule for ... not found"`).
+pub(crate) fn parse_hostfwd_remove_output(cmd: &str, output: &str) -> CoreResult<()> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_removed = lower.contains("removed")
+        && !lower.contains("not removed")
+        && !lower.contains("could not")
+        && !lower.contains("invalid")
+        && !lower.contains("error");
+    let is_not_found = lower.contains("host forwarding rule") && lower.contains("not found");
+    if is_removed || is_not_found {
+        return Ok(());
+    }
+    Err(CoreError::QmpError(format!(
+        "`{cmd}` rejected by QEMU SLIRP: {trimmed}"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -634,6 +685,17 @@ mod tests {
                     w.write_all(b"{\"return\": {\"running\": true, \"status\": \"running\"}}\r\n")
                         .await
                         .unwrap();
+                }
+                "query-balloon" => {
+                    recorded_cmds.push(exec);
+                    w.write_all(b"{\"return\": {\"actual\": 1073741824}}\r\n")
+                        .await
+                        .unwrap();
+                }
+                "balloon" => {
+                    let val = req["arguments"]["value"].as_u64().unwrap_or(0);
+                    recorded_cmds.push(format!("balloon:{val}"));
+                    w.write_all(b"{\"return\": {}}\r\n").await.unwrap();
                 }
                 "human-monitor-command" => {
                     let cmd_line = req["arguments"]["command-line"]
@@ -732,6 +794,10 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event, "NIC_RX_FILTER_CHANGED");
 
+        // Verify balloon query & target resize commands
+        assert_eq!(client.query_balloon().await.unwrap(), 1_073_741_824);
+        client.balloon(536_870_912).await.unwrap();
+
         // Dynamic hostfwd_add + hostfwd_remove via PortForwarder trait on free ephemeral port
         let free_port = allocate_ephemeral_port(Protocol::Tcp, "127.0.0.1").unwrap();
         let rule = PortForwardRule {
@@ -776,17 +842,19 @@ mod tests {
         let recorded = server_task.await.unwrap();
         assert_eq!(recorded[0], "qmp_capabilities");
         assert_eq!(recorded[1], "query-status");
+        assert_eq!(recorded[2], "query-balloon");
+        assert_eq!(recorded[3], "balloon:536870912");
         assert_eq!(
-            recorded[2],
+            recorded[4],
             format!("hostfwd_add net0 tcp:127.0.0.1:{free_port}-:80")
         );
         assert_eq!(
-            recorded[3],
+            recorded[5],
             format!("hostfwd_remove net0 tcp:127.0.0.1:{free_port}")
         );
-        assert_eq!(recorded[4], "hostfwd_add net0 tcp:127.0.0.1:9999-:80");
-        assert_eq!(recorded[5], "system_powerdown");
-        assert_eq!(recorded[6], "quit");
+        assert_eq!(recorded[6], "hostfwd_add net0 tcp:127.0.0.1:9999-:80");
+        assert_eq!(recorded[7], "system_powerdown");
+        assert_eq!(recorded[8], "quit");
     }
 
     #[test]
@@ -846,5 +914,37 @@ mod tests {
             QmpSessionState::Closed,
             "timed-out session must mark itself Closed to prevent framing desync"
         );
+    }
+
+    #[test]
+    fn hostfwd_remove_accepts_qemu_11_success_and_idempotent_not_found() {
+        let cmd = "hostfwd_remove net0 tcp:127.0.0.1:10022";
+        assert!(parse_hostfwd_remove_output(cmd, "").is_ok());
+        assert!(
+            parse_hostfwd_remove_output(
+                cmd,
+                "host forwarding rule for tcp:127.0.0.1:10022 removed\r\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            parse_hostfwd_remove_output(
+                cmd,
+                "host forwarding rule for tcp:127.0.0.1:10022 not found\r\n"
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            parse_hostfwd_remove_output(cmd, "Device 'net0' not found\r\n"),
+            Err(CoreError::QmpError(_))
+        ));
+        assert!(matches!(
+            parse_hostfwd_remove_output(cmd, "Could not remove rule: error\r\n"),
+            Err(CoreError::QmpError(_))
+        ));
+        assert!(matches!(
+            parse_hostfwd_remove_output(cmd, "Rule not removed due to error\r\n"),
+            Err(CoreError::QmpError(_))
+        ));
     }
 }

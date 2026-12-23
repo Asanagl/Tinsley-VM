@@ -1,21 +1,32 @@
+use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Utc;
+use rand::RngCore;
+use sha2::{Digest, Sha256};
 use tokio::process::{Child, Command as TokioCommand};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock, broadcast};
 use tokio::time::sleep;
 
+use crate::agent_channel::{AgentChannel, DEFAULT_HEALTH_INTERVAL_MS, GuestFrame};
 use crate::agent_client::AgentClient;
 use crate::arch::{
-    AgentTransport, CoreError, CoreResult, DistroId, DownloadPhase, DownloadProgress, ExecRequest,
-    FwCfgPayload, GUEST_NOVNC_WS_PORT, GUEST_SSH_PORT, GUEST_XRDP_PORT, HealthSnapshot, ImageTier,
-    PortForwardRule, Protocol, ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance,
-    VmLifecycle, VmState, async_trait,
+    AgentTransport, BalloonState, BootMode, CoreError, CoreResult, DistroId, DownloadPhase,
+    DownloadProgress, ExecRequest, FwCfgNetwork, FwCfgPayload, GUEST_NOVNC_WS_PORT, GUEST_SSH_PORT,
+    GUEST_XRDP_PORT, HealthSnapshot, ImageTier, NetworkMode, PackageSearchResponse,
+    PortForwardRule, Protocol, ResetMode, RuntimeState, SLIRP_DNS_IP, SLIRP_GUEST_IP,
+    SLIRP_HOST_GATEWAY_IP, SLIRP_SUBNET_CIDR, ShellSetupResponse, ToolkitId, VmConfig, VmEventKind,
+    VmInstance, VmLifecycle, VmNetworkConfig, VmState, async_trait, check_instance_ip_conflict,
+    default_guest_username, default_instance_name, derive_guest_hostname,
+    derive_subnet_gateway_dns, effective_lan_mac, effective_primary_mac,
+    normalize_and_validate_guest_username, normalize_and_validate_packages,
+    suggest_available_guest_ip, validate_password_secret, validate_vm_network_config,
 };
 use crate::config::{
     atomic_write_json, load_config, mutate_config, remove_port_forward as remove_config_pf,
@@ -33,29 +44,512 @@ use crate::downloader::{
 };
 use crate::events::{append_event, export_diagnostic_bundle, read_tail_sanitized};
 use crate::job_object::{JobObject, guard_tokio_child};
+use crate::lan_hub::LanHubManager;
 use crate::lock::InstanceLock;
 use crate::paths::{AppPaths, sanitize_instance_id};
 use crate::provisioner::{
-    EMBEDDED_AGENT_FILES, EMBEDDED_AGENT_REV, EMBEDDED_AGENT_SERVICE, NoCloudSeedSpec,
-    spawn_nocloud_seed_server,
+    EMBEDDED_AGENT_FILES, EMBEDDED_AGENT_REV, EMBEDDED_AGENT_SERVICE, FASTBOOT_TRIM_MARKER,
+    FASTBOOT_TRIM_SCRIPT, NoCloudSeedSpec, spawn_nocloud_seed_server,
 };
 use crate::qemu::{
-    NoCloudBootConfig, QemuLaunchSpec, build_nocloud_qemu_args, build_qemu_args, check_disk_image,
-    create_home_disk, create_local_qcow2_overlay, create_system_overlay,
-    inspect_qcow2_backing_filename, rebase_system_overlay_relative,
+    DirectBoot, NoCloudBootConfig, QemuLanNic, QemuLaunchSpec, build_nocloud_qemu_args,
+    build_qemu_args, check_disk_image, create_home_disk, create_local_qcow2_overlay,
+    create_system_overlay, inspect_qcow2_backing_filename, rebase_system_overlay_relative,
 };
 use crate::qmp::{
     DEFAULT_QMP_COMMAND_TIMEOUT, QmpClient, QmpSessionState, allocate_distinct_ephemeral_ports,
     check_host_port_available,
 };
 use crate::secrets::{
-    collect_ssh_public_keys, generate_agent_token, load_or_create_secrets,
-    restrict_file_to_current_user, write_ssh_config,
+    collect_ssh_public_keys, generate_agent_token, generate_random_hex,
+    get_or_create_instance_root_password, load_or_create_secrets, remove_instance_root_password,
+    restrict_file_to_current_user, set_instance_root_password, write_ssh_config,
 };
 
-const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(25);
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 const AGENT_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(60);
+const DKB_BOOT_READY_TIMEOUT: Duration = Duration::from_secs(25);
 const NOCLOUD_PROVISION_TIMEOUT: Duration = Duration::from_secs(1200);
+const BALLOON_CACHE_MAX_AGE: Duration = Duration::from_secs(5);
+const CHANNEL_HEALTH_MAX_AGE: Duration = Duration::from_secs(6);
+const BALLOON_MIN_MB: u64 = 512;
+const BALLOON_HEADROOM_MB: u64 = 256;
+const BYTES_PER_MIB: u64 = 1024 * 1024;
+const EVENT_CHANNEL_CAPACITY: usize = 64;
+
+/// Schema version for `<instance_dir>/boot/boot.json`.
+pub const BOOT_METADATA_SCHEMA: u32 = 1;
+
+/// Metadata written atomically to `<instance_dir>/boot/boot.json` (last file written).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BootMetadata {
+    pub schema: u32,
+    pub kernel_release: String,
+    pub cmdline: String,
+    pub vmlinuz_sha256: String,
+    pub initrd_sha256: String,
+}
+
+/// Decision for maintaining the per-instance Direct Kernel Boot cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelCacheAction {
+    Keep,
+    Extract,
+    InvalidateForUpgrade,
+}
+
+/// Sanitize a guest `/proc/cmdline` for QEMU `-append`:
+/// - Strips `BOOT_IMAGE=...`
+/// - Ensures `console=ttyS0,115200` appears exactly once (preserving root/subvol/LVM args).
+pub fn sanitize_kernel_cmdline(raw: &str) -> String {
+    let mut parts: Vec<&str> = raw
+        .split_ascii_whitespace()
+        .filter(|tok| {
+            !tok.starts_with("BOOT_IMAGE=")
+                && *tok != "console=ttyS0"
+                && !tok.starts_with("console=ttyS0,")
+        })
+        .collect();
+    parts.push("console=ttyS0,115200");
+    parts.join(" ")
+}
+
+/// Validate raw JSON contents of `boot.json`.
+pub fn parse_and_validate_boot_metadata(raw: &str) -> Option<BootMetadata> {
+    let meta: BootMetadata = serde_json::from_str(raw).ok()?;
+    if meta.schema != BOOT_METADATA_SCHEMA {
+        return None;
+    }
+    if meta.kernel_release.trim().is_empty() || meta.cmdline.trim().is_empty() {
+        return None;
+    }
+    if !is_real_sha256(&meta.vmlinuz_sha256) || !is_real_sha256(&meta.initrd_sha256) {
+        return None;
+    }
+    Some(meta)
+}
+
+/// Decide whether to keep, re-extract, or invalidate the DKB cache for a running guest.
+pub fn decide_kernel_cache_action(
+    cached: Option<&BootMetadata>,
+    running_release: &str,
+    newest_installed_release: Option<&str>,
+    guest_vmlinuz_sha256: Option<&str>,
+    guest_initrd_sha256: Option<&str>,
+) -> KernelCacheAction {
+    let running = running_release.trim();
+    if running.is_empty() {
+        return KernelCacheAction::Keep;
+    }
+    if let Some(newest) = newest_installed_release
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && newest != running
+    {
+        return KernelCacheAction::InvalidateForUpgrade;
+    }
+    let Some(meta) = cached else {
+        return KernelCacheAction::Extract;
+    };
+    if meta.schema != BOOT_METADATA_SCHEMA || meta.kernel_release.trim() != running {
+        return KernelCacheAction::Extract;
+    }
+    if let Some(sha) = guest_vmlinuz_sha256
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !sha.eq_ignore_ascii_case(&meta.vmlinuz_sha256)
+    {
+        return KernelCacheAction::Extract;
+    }
+    if let Some(sha) = guest_initrd_sha256.map(str::trim).filter(|s| !s.is_empty())
+        && !sha.eq_ignore_ascii_case(&meta.initrd_sha256)
+    {
+        return KernelCacheAction::Extract;
+    }
+    KernelCacheAction::Keep
+}
+
+/// Decide whether a failed boot attempt should automatically fall back to firmware boot.
+pub fn decide_boot_fallback(attempted_mode: BootMode, failed: bool) -> Option<BootMode> {
+    if failed && attempted_mode == BootMode::Direct {
+        Some(BootMode::Firmware)
+    } else {
+        None
+    }
+}
+
+/// Compute safe idle balloon target in MiB:
+/// clamped to `min(configured_mb, max(512, guest_used_mb + 256))`.
+pub fn compute_idle_balloon_target_mb(configured_mb: u64, guest_used_mb: u64) -> u64 {
+    let desired = guest_used_mb
+        .saturating_add(BALLOON_HEADROOM_MB)
+        .max(BALLOON_MIN_MB);
+    desired.min(configured_mb)
+}
+
+/// Compute reclaimed memory in MiB from configured vs QMP `actual` memory.
+pub fn compute_reclaimed_mb(configured_mb: u64, actual_mb: u64) -> u64 {
+    configured_mb.saturating_sub(actual_mb)
+}
+
+/// Subtract balloon-reclaimed memory from reported guest `ram_used_mb` because with
+/// `deflate-on-oom=on`, Linux `/proc/meminfo` `MemTotal` does not shrink when inflated.
+pub fn apply_balloon_memory_correction(health: &mut HealthSnapshot, balloon: Option<BalloonState>) {
+    if let Some(b) = balloon
+        && b.reclaimed_mb > 0
+    {
+        health.ram_used_mb = health.ram_used_mb.saturating_sub(b.reclaimed_mb);
+    }
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+fn sha256_file_hex(path: &Path) -> CoreResult<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn atomic_write_bytes(target: &Path, data: &[u8]) -> CoreResult<()> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let nonce = rand::rngs::OsRng.next_u64();
+    let tmp = target.with_file_name(format!(
+        ".{}.{nonce:016x}.tmp",
+        target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("blob"),
+    ));
+    fs::write(&tmp, data)?;
+    if let Err(err) = replace_boot_file_atomic(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_boot_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let s: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let d: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            s.as_ptr(),
+            d.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_boot_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::rename(src, dst)
+}
+
+fn invalidate_boot_cache_as_bad(paths: &AppPaths, instance_id: &str) {
+    let meta = paths.instance_boot_metadata(instance_id);
+    if meta.is_file() {
+        let bad = paths.instance_boot_metadata_bad(instance_id);
+        let _ = replace_boot_file_atomic(&meta, &bad);
+    }
+}
+
+fn clear_boot_cache(paths: &AppPaths, instance_id: &str) {
+    let boot_dir = paths.instance_boot_dir(instance_id);
+    if boot_dir.is_dir() {
+        let _ = fs::remove_dir_all(&boot_dir);
+    }
+}
+
+fn load_valid_direct_boot(
+    paths: &AppPaths,
+    instance_id: &str,
+) -> Option<(DirectBoot, BootMetadata)> {
+    let meta_path = paths.instance_boot_metadata(instance_id);
+    if !meta_path.is_file() {
+        return None;
+    }
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let Some(meta) = parse_and_validate_boot_metadata(&raw) else {
+        invalidate_boot_cache_as_bad(paths, instance_id);
+        return None;
+    };
+    let kernel = paths.instance_boot_kernel(instance_id);
+    let initrd = paths.instance_boot_initrd(instance_id);
+    if !kernel.is_file() || !initrd.is_file() {
+        invalidate_boot_cache_as_bad(paths, instance_id);
+        return None;
+    }
+    let k_sha = sha256_file_hex(&kernel).ok()?;
+    let i_sha = sha256_file_hex(&initrd).ok()?;
+    if !k_sha.eq_ignore_ascii_case(&meta.vmlinuz_sha256)
+        || !i_sha.eq_ignore_ascii_case(&meta.initrd_sha256)
+    {
+        invalidate_boot_cache_as_bad(paths, instance_id);
+        return None;
+    }
+    let sanitized = sanitize_kernel_cmdline(&meta.cmdline);
+    Some((
+        DirectBoot {
+            kernel,
+            initrd,
+            append: sanitized,
+        },
+        meta,
+    ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GuestBootProbe {
+    running: String,
+    newest: String,
+    vmlinuz_path: String,
+    initrd_path: String,
+    vmlinuz_sha256: String,
+    initrd_sha256: String,
+    cmdline: String,
+}
+
+async fn run_post_boot_maintenance(
+    base_paths: AppPaths,
+    paths: AppPaths,
+    instance_id: String,
+    agent: AgentClient,
+    fast_boot: bool,
+    guest_username: String,
+) {
+    if !fast_boot {
+        return;
+    }
+
+    // 1. One-shot safe boot-trim migration for existing instances (idempotent marker).
+    let check_cmd = format!("test -f {FASTBOOT_TRIM_MARKER} && echo ok || echo missing");
+    if let Ok(resp) = agent
+        .exec(&ExecRequest {
+            command: check_cmd,
+            cwd: None,
+            timeout_sec: Some(10),
+        })
+        .await
+        && resp.stdout.trim() == "missing"
+    {
+        let script_bytes = FASTBOOT_TRIM_SCRIPT.as_bytes().to_vec();
+        if agent
+            .upload_file(".ntscvm-fastboot-v1.sh", script_bytes)
+            .await
+            .is_ok()
+        {
+            let run_cmd = format!(
+                "sudo bash /home/{guest_username}/.ntscvm-fastboot-v1.sh && rm -f /home/{guest_username}/.ntscvm-fastboot-v1.sh"
+            );
+            let run_res = agent
+                .exec(&ExecRequest {
+                    command: run_cmd,
+                    cwd: None,
+                    timeout_sec: Some(30),
+                })
+                .await;
+            if let Ok(r) = run_res
+                && r.exit_code == 0
+            {
+                let _ = append_event(
+                    &base_paths,
+                    "info",
+                    "vm",
+                    "Applied fastboot-v1 safe systemd trims",
+                    serde_json::json!({ "instance_id": instance_id }),
+                );
+            }
+        }
+    }
+
+    // 2. Direct Kernel Boot metadata check, upgrade invalidation, and lazy extraction.
+    let probe_cmd = r#"sudo python3 - <<'PY'
+import glob, hashlib, json, os, platform, re
+rel = platform.release()
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+def ver_key(s):
+    return tuple((0, int(x)) if x.isdigit() else (1, x) for x in re.split(r"(\d+)", s))
+cands = [os.path.basename(p)[len("vmlinuz-"):] for p in glob.glob("/boot/vmlinuz-*") if os.path.isfile(p)]
+cands = [c for c in cands if not c.endswith((".old", ".bak", ".dpkg-old")) and not c.startswith("0-rescue")]
+newest = max(cands, key=ver_key) if cands else rel
+vmlinuz = f"/boot/vmlinuz-{rel}"
+if not os.path.isfile(vmlinuz):
+    vmlinuz = "/boot/vmlinuz"
+initrd = next((p for p in (f"/boot/initrd.img-{rel}", f"/boot/initramfs-{rel}.img", "/boot/initrd.img") if os.path.isfile(p)), "")
+cmdline = open("/proc/cmdline", "r", encoding="utf-8").read().strip()
+print(json.dumps({
+    "running": rel,
+    "newest": newest,
+    "vmlinuz_path": vmlinuz if os.path.isfile(vmlinuz) else "",
+    "initrd_path": initrd,
+    "vmlinuz_sha256": sha(vmlinuz) if os.path.isfile(vmlinuz) else "",
+    "initrd_sha256": sha(initrd) if initrd else "",
+    "cmdline": cmdline,
+}))
+PY"#;
+
+    let Ok(probe_resp) = agent
+        .exec(&ExecRequest {
+            command: probe_cmd.into(),
+            cwd: None,
+            timeout_sec: Some(30),
+        })
+        .await
+    else {
+        return;
+    };
+    if probe_resp.exit_code != 0 {
+        return;
+    }
+    let Ok(probe) = serde_json::from_str::<GuestBootProbe>(probe_resp.stdout.trim()) else {
+        return;
+    };
+
+    let cached_meta = fs::read_to_string(paths.instance_boot_metadata(&instance_id))
+        .ok()
+        .and_then(|raw| parse_and_validate_boot_metadata(&raw));
+
+    let action = decide_kernel_cache_action(
+        cached_meta.as_ref(),
+        &probe.running,
+        Some(&probe.newest),
+        Some(&probe.vmlinuz_sha256),
+        Some(&probe.initrd_sha256),
+    );
+
+    match action {
+        KernelCacheAction::Keep => {}
+        KernelCacheAction::InvalidateForUpgrade => {
+            clear_boot_cache(&paths, &instance_id);
+            let _ = append_event(
+                &base_paths,
+                "info",
+                "vm",
+                "Kernel upgrade pending; invalidated direct boot cache",
+                serde_json::json!({
+                    "instance_id": instance_id,
+                    "running": probe.running,
+                    "newest": probe.newest,
+                }),
+            );
+        }
+        KernelCacheAction::Extract => {
+            if !probe.vmlinuz_path.starts_with("/boot/")
+                || !probe.initrd_path.starts_with("/boot/")
+                || probe.vmlinuz_path.contains("..")
+                || probe.initrd_path.contains("..")
+            {
+                return;
+            }
+            let stage_cmd = format!(
+                "sudo rm -rf /home/ntsc/.ntscvm-boot && sudo install -d -m0755 -o ntsc -g ntsc /home/ntsc/.ntscvm-boot && sudo install -m0644 -o ntsc -g ntsc '{}' /home/ntsc/.ntscvm-boot/vmlinuz && sudo install -m0644 -o ntsc -g ntsc '{}' /home/ntsc/.ntscvm-boot/initrd.img",
+                probe.vmlinuz_path.replace('\'', "'\\''"),
+                probe.initrd_path.replace('\'', "'\\''"),
+            );
+            let staged = agent
+                .exec(&ExecRequest {
+                    command: stage_cmd,
+                    cwd: None,
+                    timeout_sec: Some(30),
+                })
+                .await;
+            let ok_stage = staged.is_ok_and(|r| r.exit_code == 0);
+            let extracted = if ok_stage {
+                let k_res = agent.download_file(".ntscvm-boot/vmlinuz").await;
+                let i_res = agent.download_file(".ntscvm-boot/initrd.img").await;
+                match (k_res, i_res) {
+                    (Ok(k_bytes), Ok(i_bytes)) => {
+                        let k_sha = sha256_bytes_hex(&k_bytes);
+                        let i_sha = sha256_bytes_hex(&i_bytes);
+                        if k_sha.eq_ignore_ascii_case(&probe.vmlinuz_sha256)
+                            && i_sha.eq_ignore_ascii_case(&probe.initrd_sha256)
+                        {
+                            let boot_dir = paths.instance_boot_dir(&instance_id);
+                            let _ = fs::create_dir_all(&boot_dir);
+                            let k_dst = paths.instance_boot_kernel(&instance_id);
+                            let i_dst = paths.instance_boot_initrd(&instance_id);
+                            let m_dst = paths.instance_boot_metadata(&instance_id);
+                            let meta = BootMetadata {
+                                schema: BOOT_METADATA_SCHEMA,
+                                kernel_release: probe.running.clone(),
+                                cmdline: sanitize_kernel_cmdline(&probe.cmdline),
+                                vmlinuz_sha256: k_sha,
+                                initrd_sha256: i_sha,
+                            };
+                            atomic_write_bytes(&k_dst, &k_bytes).is_ok()
+                                && atomic_write_bytes(&i_dst, &i_bytes).is_ok()
+                                && atomic_write_json(&m_dst, &meta).is_ok()
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+
+            let _ = agent
+                .exec(&ExecRequest {
+                    command: "sudo rm -rf /home/ntsc/.ntscvm-boot".into(),
+                    cwd: None,
+                    timeout_sec: Some(10),
+                })
+                .await;
+
+            if extracted {
+                let _ = append_event(
+                    &base_paths,
+                    "info",
+                    "vm",
+                    "Extracted direct kernel boot cache",
+                    serde_json::json!({
+                        "instance_id": instance_id,
+                        "kernel_release": probe.running,
+                    }),
+                );
+            }
+        }
+    }
+}
 
 /// Input parameters for creating and NoCloud-provisioning a new distro instance.
 #[derive(Debug, Clone)]
@@ -71,15 +565,40 @@ pub struct CreateInstanceRequest<'a> {
     pub use_download_proxy: Option<bool>,
     /// Optional explicit localhost proxy port when `use_download_proxy` is enabled.
     pub download_proxy_port: Option<u16>,
+    /// Optional custom POSIX Linux username (defaults to lowercase `tinsley-vm-<model>-<n>`).
+    pub guest_username: Option<&'a str>,
+    /// Optional custom Linux root password (randomly generated when omitted or empty).
+    pub root_password: Option<&'a str>,
+    /// Optional additional apt/dnf package names to install during provisioning.
+    pub custom_packages: Vec<String>,
 }
 
 #[derive(Default)]
 struct LiveSession {
     child: Option<Child>,
     job: Option<JobObject>,
-    qmp: Option<QmpClient>,
+    qmp: Option<Arc<QmpClient>>,
     last_net_sample: Option<(Instant, u64, u64)>,
     cached_agent: Option<(u16, String, AgentClient)>,
+    balloon_cache: Option<(Instant, BalloonState)>,
+    last_balloon: Option<BalloonState>,
+    configured_memory_mb: u64,
+    push_visible: bool,
+    idle_reclaim_active: bool,
+    channel_health: Option<(Instant, HealthSnapshot)>,
+    agent_channel: Option<Arc<AgentChannel>>,
+    channel_task: Option<tokio::task::JoinHandle<()>>,
+    maintenance_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+fn abort_background_tasks(session: &mut LiveSession) {
+    if let Some(task) = session.channel_task.take() {
+        task.abort();
+    }
+    if let Some(task) = session.maintenance_task.take() {
+        task.abort();
+    }
+    session.agent_channel = None;
 }
 
 type CachedConfig = (Option<SystemTime>, u64, Instant, Arc<VmConfig>);
@@ -91,13 +610,39 @@ fn config_fingerprint(path: &Path) -> Option<(Option<SystemTime>, u64)> {
         .map(|meta| (meta.modified().ok(), meta.len()))
 }
 
-/// High-level VM lifecycle and port-forwarding orchestrator shared by `ntscvm-cli` and Tauri v2.
+struct TransientLockGuard<'a> {
+    state: &'a StdMutex<(usize, Option<InstanceLock>)>,
+}
+
+impl Drop for TransientLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.0 > 0 {
+                guard.0 -= 1;
+            }
+            if guard.0 == 0 {
+                guard.1 = None;
+            }
+        }
+    }
+}
+
+/// High-level multi-VM lifecycle, networking, and port-forwarding orchestrator shared by
+/// `ntscvm-cli` and Tauri v2.
 pub struct VmManager {
     base_paths: AppPaths,
-    lifecycle_lock: Mutex<()>,
+    storage_lock: RwLock<()>,
+    provision_lock: Mutex<()>,
+    instance_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    config_write_lock: StdMutex<()>,
     held_instance_lock: StdMutex<Option<InstanceLock>>,
-    session: Mutex<LiveSession>,
+    transient_lock: StdMutex<(usize, Option<InstanceLock>)>,
+    sessions: Arc<Mutex<HashMap<String, LiveSession>>>,
+    push_visible: Arc<AtomicBool>,
     config_cache: StdMutex<Option<CachedConfig>>,
+    events_tx: broadcast::Sender<VmEventKind>,
+    active_channels: StdMutex<HashMap<String, Arc<AgentChannel>>>,
+    lan_hub: Arc<LanHubManager>,
 }
 
 impl VmManager {
@@ -107,13 +652,106 @@ impl VmManager {
     }
 
     pub fn new(base_paths: AppPaths) -> Self {
+        let (events_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             base_paths,
-            lifecycle_lock: Mutex::new(()),
+            storage_lock: RwLock::new(()),
+            provision_lock: Mutex::new(()),
+            instance_locks: StdMutex::new(HashMap::new()),
+            config_write_lock: StdMutex::new(()),
             held_instance_lock: StdMutex::new(None),
-            session: Mutex::new(LiveSession::default()),
+            transient_lock: StdMutex::new((0, None)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            push_visible: Arc::new(AtomicBool::new(true)),
             config_cache: StdMutex::new(None),
+            events_tx,
+            active_channels: StdMutex::new(HashMap::new()),
+            lan_hub: Arc::new(LanHubManager::new()),
         }
+    }
+
+    fn instance_lock(&self, instance_id: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .instance_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(instance_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    fn set_instance_channel(&self, instance_id: &str, channel: Option<Arc<AgentChannel>>) {
+        if let Ok(mut guard) = self.active_channels.lock() {
+            match channel {
+                Some(ch) => {
+                    guard.insert(instance_id.to_string(), ch);
+                }
+                None => {
+                    guard.remove(instance_id);
+                }
+            }
+        }
+    }
+
+    fn active_instance_id_or_default(&self) -> String {
+        self.load_config()
+            .map(|cfg| self.resolve_active_instance(&cfg).id)
+            .unwrap_or_else(|_| "default".to_string())
+    }
+
+    /// Subscribe to coalesced runtime, health, and balloon state change notifications.
+    pub fn subscribe(&self) -> broadcast::Receiver<VmEventKind> {
+        self.events_tx.subscribe()
+    }
+
+    /// Returns `true` when the active instance's virtio-serial channel is connected AND
+    /// has received an authenticated valid guest frame on the current connection.
+    pub fn push_active(&self) -> bool {
+        let active_id = self.active_instance_id_or_default();
+        if let Ok(guard) = self.active_channels.lock()
+            && let Some(ch) = guard.get(&active_id)
+        {
+            return ch.is_authenticated();
+        }
+        false
+    }
+
+    /// Await the currently running post-boot maintenance task (if any) on the active instance.
+    pub async fn wait_for_maintenance(&self) {
+        let active_id = self.active_instance_id_or_default();
+        let handle = {
+            let mut sessions = self.sessions.lock().await;
+            sessions
+                .get_mut(&active_id)
+                .and_then(|s| s.maintenance_task.take())
+        };
+        if let Some(h) = handle {
+            let _ = h.await;
+        }
+    }
+
+    /// Notify the manager whether the host UI window is currently visible so the active VM push
+    /// channel switches between 2s periodic telemetry (`true`) and event-only (`false`).
+    pub async fn set_push_visible(&self, visible: bool) {
+        self.push_visible.store(visible, Ordering::SeqCst);
+        let active_id = self.active_instance_id_or_default();
+        let mut sessions = self.sessions.lock().await;
+        for (id, session) in sessions.iter_mut() {
+            session.push_visible = visible;
+            if let Some(ref channel) = session.agent_channel {
+                let rate = if visible && *id == active_id {
+                    DEFAULT_HEALTH_INTERVAL_MS
+                } else {
+                    0
+                };
+                channel.set_rate(rate);
+            }
+        }
+    }
+
+    fn emit_event(&self, kind: VmEventKind) {
+        let _ = self.events_tx.send(kind);
     }
 
     /// Acquire and retain the per-`data_dir` `InstanceLock` for the lifetime of this `VmManager`
@@ -131,19 +769,31 @@ impl VmManager {
         Ok(())
     }
 
-    /// Acquire a transient `InstanceLock` for one-shot mutating CLI operations unless this
-    /// `VmManager` already owns the process-wide `InstanceLock`.
-    fn acquire_transient_lock(&self) -> CoreResult<Option<InstanceLock>> {
-        let guard = self
+    /// Acquire a ref-counted transient `InstanceLock` for one-shot mutating CLI operations unless
+    /// this `VmManager` already owns the process-wide `InstanceLock`. Concurrent in-process ops
+    /// share the single OS lock so `stop`/`switch` never stall behind provisioning.
+    fn acquire_transient_lock(&self) -> CoreResult<Option<TransientLockGuard<'_>>> {
+        let held = self
             .held_instance_lock
             .lock()
             .map_err(|_| CoreError::Other("instance lock mutex poisoned".into()))?;
-        if guard.is_some() {
+        if held.is_some() {
             return Ok(None);
         }
-        drop(guard);
-        let lock = InstanceLock::acquire(&self.base_paths)?;
-        Ok(Some(lock))
+        drop(held);
+
+        let mut transient = self
+            .transient_lock
+            .lock()
+            .map_err(|_| CoreError::Other("transient lock mutex poisoned".into()))?;
+        if transient.0 == 0 {
+            let lock = InstanceLock::acquire(&self.base_paths)?;
+            transient.1 = Some(lock);
+        }
+        transient.0 += 1;
+        Ok(Some(TransientLockGuard {
+            state: &self.transient_lock,
+        }))
     }
 
     fn refresh_config_cache(&self, cfg: &VmConfig) {
@@ -182,6 +832,10 @@ impl VmManager {
     where
         F: FnOnce(&mut VmConfig) -> CoreResult<()>,
     {
+        let _cfg_guard = self
+            .config_write_lock
+            .lock()
+            .map_err(|_| CoreError::Other("config write lock mutex poisoned".into()))?;
         let cfg = mutate_config(&self.base_paths, f)?;
         self.refresh_config_cache(&cfg);
         Ok(cfg)
@@ -226,29 +880,110 @@ impl VmManager {
                 } else {
                     vec![ToolkitId::NetCore, ToolkitId::PacketSec]
                 },
+                custom_packages: vec![],
                 vcpus: cfg.vcpus,
                 memory_mb: cfg.memory_mb,
                 provisioned: cfg.setup_completed,
                 legacy_prebuilt: true,
                 created_at: String::new(),
+                guest_username: "ntsc".to_string(),
+                network: VmNetworkConfig::default(),
             })
+    }
+
+    /// Resolve a specific instance by ID, falling back to the legacy synthetic `"default"` entry.
+    pub fn resolve_instance(&self, cfg: &VmConfig, instance_id: &str) -> Option<VmInstance> {
+        if let Some(found) = cfg.instances.iter().find(|i| i.id == instance_id) {
+            return Some(found.clone());
+        }
+        let active = self.resolve_active_instance(cfg);
+        if active.id == instance_id {
+            Some(active)
+        } else {
+            None
+        }
     }
 
     pub fn list_instances(&self) -> CoreResult<Vec<VmInstance>> {
         Ok(self.load_config()?.instances)
     }
 
-    /// Switch active VM instance (stops currently running VM gracefully first if needed).
-    pub async fn switch_instance(&self, instance_id: &str) -> CoreResult<VmConfig> {
-        let pre_rt = self.status().await?;
-        if pre_rt.state.is_active() {
-            self.stop().await?;
-        }
+    /// Suggest an unoccupied private IPv4 address inside `subnet_cidr`.
+    pub fn suggest_guest_ip(
+        &self,
+        subnet_cidr: &str,
+        exclude_instance_id: Option<&str>,
+    ) -> CoreResult<String> {
+        let cfg = self.load_config()?;
+        suggest_available_guest_ip(subnet_cidr, &cfg.instances, exclude_instance_id)
+    }
 
-        let _life_guard = self.lifecycle_lock.lock().await;
+    /// Validate and persist a VM instance's network configuration, rejecting cross-VM IP collisions.
+    pub async fn update_instance_network(
+        &self,
+        instance_id: &str,
+        net: VmNetworkConfig,
+    ) -> CoreResult<VmConfig> {
+        let normalized = validate_vm_network_config(&net)?;
+        let saved = self.mutate_config(|cfg| {
+            if !cfg.instances.iter().any(|i| i.id == instance_id) {
+                return Err(CoreError::ConfigError(format!(
+                    "instance `{instance_id}` not found"
+                )));
+            }
+            if let Some(other) =
+                check_instance_ip_conflict(&cfg.instances, instance_id, &normalized)
+            {
+                return Err(CoreError::ConfigError(format!(
+                    "IP {} is already assigned to VM `{}`",
+                    normalized.guest_ip, other.name
+                )));
+            }
+            if let Some(inst) = cfg.instances.iter_mut().find(|i| i.id == instance_id) {
+                inst.network = normalized.clone();
+            }
+            Ok(())
+        })?;
+        let is_live_session = {
+            let sessions = self.sessions.lock().await;
+            sessions.contains_key(instance_id)
+        };
+        let mut persisted_rt = false;
+        if !is_live_session {
+            let paths = self.effective_paths_for(&saved);
+            let rt_file = paths.instance_runtime_state_file(instance_id);
+            if rt_file.is_file()
+                && let Ok(raw) = fs::read_to_string(&rt_file)
+                && let Ok(mut rt) = serde_json::from_str::<RuntimeState>(&raw)
+                && !rt.state.is_active()
+            {
+                rt.network_mode = Some(normalized.mode);
+                rt.guest_ip = Some(if normalized.mode == NetworkMode::CustomLan {
+                    SLIRP_GUEST_IP.to_string()
+                } else {
+                    normalized.guest_ip.clone()
+                });
+                rt.lan_ip = if normalized.mode == NetworkMode::CustomLan {
+                    Some(normalized.guest_ip)
+                } else {
+                    None
+                };
+                self.persist_runtime_state(&paths, &rt)?;
+                persisted_rt = true;
+            }
+        }
+        if !persisted_rt {
+            self.emit_event(VmEventKind::Runtime);
+        }
+        Ok(saved)
+    }
+
+    /// Switch UI focus to another VM instance **without** stopping already-running VMs.
+    pub async fn switch_instance(&self, instance_id: &str) -> CoreResult<VmConfig> {
+        let _storage_guard = self.storage_lock.read().await;
         let _inst_guard = self.acquire_transient_lock()?;
 
-        mutate_config(&self.base_paths, |cfg| {
+        let saved = self.mutate_config(|cfg| {
             let Some(target) = cfg.instances.iter().find(|i| i.id == instance_id).cloned() else {
                 return Err(CoreError::ConfigError(format!(
                     "instance `{instance_id}` not found"
@@ -259,21 +994,58 @@ impl VmManager {
             cfg.vcpus = target.vcpus;
             cfg.memory_mb = target.memory_mb;
             Ok(())
-        })
-    }
+        })?;
 
-    /// Delete an instance and its isolated disk directory (`vm/<id>`).
-    pub async fn delete_instance(&self, instance_id: &str) -> CoreResult<VmConfig> {
-        let pre_rt = self.status().await?;
-        if pre_rt.state.is_active() && pre_rt.instance_id == instance_id {
-            self.stop().await?;
+        let visible = self.push_visible.load(Ordering::SeqCst);
+        {
+            let sessions = self.sessions.lock().await;
+            for (id, session) in sessions.iter() {
+                if let Some(ref ch) = session.agent_channel {
+                    let rate = if visible && *id == instance_id {
+                        DEFAULT_HEALTH_INTERVAL_MS
+                    } else {
+                        0
+                    };
+                    ch.set_rate(rate);
+                }
+            }
         }
 
-        let _life_guard = self.lifecycle_lock.lock().await;
+        let paths = self.effective_paths_for(&saved);
+        if let Ok(rt) = self.read_runtime_state_for(&saved, &paths, instance_id)
+            && rt.state == VmState::Running
+            && let Some(ssh_port) = rt.ssh_port
+            && let Some(target) = self.resolve_instance(&saved, instance_id)
+        {
+            let _ = write_ssh_config(&paths, ssh_port, target.effective_guest_username());
+        }
+
+        self.emit_event(VmEventKind::Runtime);
+        Ok(saved)
+    }
+
+    /// Delete an instance and its isolated disk directory (`vm/<id>`), stopping only that VM if active.
+    pub async fn delete_instance(&self, instance_id: &str) -> CoreResult<VmConfig> {
+        let cfg_pre = self.load_config()?;
+        let paths_pre = self.effective_paths_for(&cfg_pre);
+        let pre_rt = self
+            .status_for_instance(&cfg_pre, &paths_pre, instance_id)
+            .await?;
+        if pre_rt.state.is_active() {
+            self.stop_instance(instance_id).await?;
+        }
+
+        let _storage_guard = self.storage_lock.read().await;
+        let inst_mutex = self.instance_lock(instance_id);
+        let _vm_guard = inst_mutex.lock().await;
         let _inst_guard = self.acquire_transient_lock()?;
 
-        let rt_now = self.status().await?;
-        if rt_now.state.is_active() && rt_now.instance_id == instance_id {
+        let cfg_snapshot = self.load_config()?;
+        let paths = resolve_paths_with_config(&self.base_paths, &cfg_snapshot);
+        let rt_now = self
+            .status_for_instance(&cfg_snapshot, &paths, instance_id)
+            .await?;
+        if rt_now.state.is_active() {
             return Err(CoreError::InvalidStateTransition {
                 from: rt_now.state,
                 to: VmState::Stopped,
@@ -281,14 +1053,21 @@ impl VmManager {
             });
         }
 
-        let cfg_snapshot = self.load_config()?;
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(mut session) = sessions.remove(instance_id) {
+                abort_background_tasks(&mut session);
+            }
+        }
+        self.set_instance_channel(instance_id, None);
+        self.lan_hub.leave_all_for(instance_id).await;
+
         if !cfg_snapshot.instances.iter().any(|i| i.id == instance_id) {
             return Err(CoreError::ConfigError(format!(
                 "instance `{instance_id}` not found"
             )));
         }
 
-        let paths = resolve_paths_with_config(&self.base_paths, &cfg_snapshot);
         let inst_dir = paths.instance_vm_dir(instance_id);
         if inst_dir == paths.vm_dir() {
             for f in [
@@ -305,11 +1084,13 @@ impl VmManager {
                     fs::remove_file(&p)?;
                 }
             }
+            clear_boot_cache(&paths, instance_id);
         } else if inst_dir.is_dir() {
             fs::remove_dir_all(&inst_dir)?;
         }
+        let _ = remove_instance_root_password(&paths, instance_id);
 
-        mutate_config(&self.base_paths, |cfg| {
+        let updated = self.mutate_config(|cfg| {
             cfg.instances.retain(|i| i.id != instance_id);
             if cfg.active_instance_id == instance_id
                 || !cfg.instances.iter().any(|i| i.id == cfg.active_instance_id)
@@ -325,7 +1106,9 @@ impl VmManager {
                 }
             }
             Ok(())
-        })
+        })?;
+        self.emit_event(VmEventKind::Runtime);
+        Ok(updated)
     }
 
     /// Create and provision a new multi-distro instance using official cloud images + NoCloud.
@@ -360,12 +1143,8 @@ impl VmManager {
             )));
         }
 
-        let pre_rt = self.status().await?;
-        if pre_rt.state.is_active() {
-            self.stop().await?;
-        }
-
-        let _life_guard = self.lifecycle_lock.lock().await;
+        let _storage_guard = self.storage_lock.read().await;
+        let _prov_guard = self.provision_lock.lock().await;
         let _inst_guard = self.acquire_transient_lock()?;
 
         let cfg = self.load_config()?;
@@ -394,6 +1173,7 @@ impl VmManager {
             CoreError::DownloadError(format!("cloud image for `{distro}` not found in manifest"))
         })?;
 
+        let valid_custom_packages = normalize_and_validate_packages(&req.custom_packages)?;
         let tier = if req.toolkits.contains(&ToolkitId::Desktop) {
             ImageTier::Desktop
         } else {
@@ -411,9 +1191,21 @@ impl VmManager {
             suffix += 1;
         }
         let display_name = if req.name.trim().is_empty() {
-            distro.display_name().to_string()
+            default_instance_name(distro, &cfg.instances)
         } else {
             req.name.trim().to_string()
+        };
+        let guest_username = match req.guest_username.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => normalize_and_validate_guest_username(raw)?,
+            None => default_guest_username(distro, &cfg.instances),
+        };
+        let guest_hostname = derive_guest_hostname(&display_name, &guest_username);
+        let root_password = match req.root_password.filter(|s| !s.is_empty()) {
+            Some(pw) => {
+                validate_password_secret(pw)?;
+                pw.to_string()
+            }
+            None => generate_random_hex(8),
         };
 
         let effective_use_proxy = req.use_download_proxy.unwrap_or(cfg.download_use_proxy);
@@ -532,6 +1324,24 @@ impl VmManager {
         });
 
         let secrets = load_or_create_secrets(&paths)?;
+        set_instance_root_password(&paths, &instance_id, &root_password)?;
+        struct FailedSecretCleanup<'a> {
+            paths: &'a AppPaths,
+            instance_id: &'a str,
+            active: bool,
+        }
+        impl Drop for FailedSecretCleanup<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = remove_instance_root_password(self.paths, self.instance_id);
+                }
+            }
+        }
+        let mut secret_cleanup = FailedSecretCleanup {
+            paths: &paths,
+            instance_id: &instance_id,
+            active: true,
+        };
         let ssh_keys = collect_ssh_public_keys(
             &paths,
             cfg.import_host_ssh_keys,
@@ -539,9 +1349,12 @@ impl VmManager {
         )?;
         let seed_spec = NoCloudSeedSpec {
             instance_id: instance_id.clone(),
-            hostname: "ntscvm".into(),
+            hostname: guest_hostname,
+            guest_username: guest_username.clone(),
+            root_password,
             distro,
             toolkits: req.toolkits.clone(),
+            custom_packages: valid_custom_packages.clone(),
             ssh_public_keys: ssh_keys,
             rdp_password: secrets.rdp_password,
             host_proxy_port: effective_proxy_port,
@@ -721,21 +1534,29 @@ impl VmManager {
             cfg.system_disk_gb,
         )?;
 
+        let auto_ip = suggest_available_guest_ip(SLIRP_SUBNET_CIDR, &cfg.instances, None)
+            .unwrap_or_else(|_| SLIRP_GUEST_IP.to_string());
         let instance = VmInstance {
             id: instance_id.clone(),
             name: display_name,
             distro,
             tier,
             toolkits: req.toolkits,
+            custom_packages: valid_custom_packages,
             vcpus: req.vcpus,
             memory_mb: req.memory_mb,
             provisioned: true,
             legacy_prebuilt: false,
             created_at: Utc::now().to_rfc3339(),
+            guest_username,
+            network: VmNetworkConfig {
+                guest_ip: auto_ip,
+                ..VmNetworkConfig::default()
+            },
         };
 
         let inst_clone = instance.clone();
-        mutate_config(&self.base_paths, |cfg_mut| {
+        self.mutate_config(|cfg_mut| {
             cfg_mut.instances.push(inst_clone);
             cfg_mut.active_instance_id = instance_id.clone();
             cfg_mut.tier = tier;
@@ -744,6 +1565,7 @@ impl VmManager {
             cfg_mut.setup_completed = true;
             Ok(())
         })?;
+        secret_cleanup.active = false;
 
         let rt = RuntimeState {
             state: VmState::Stopped,
@@ -838,12 +1660,15 @@ impl VmManager {
         detect_local_host_proxy()
     }
 
-    pub fn read_runtime_state_with(
+    pub fn read_runtime_state_for(
         &self,
         cfg: &VmConfig,
         paths: &AppPaths,
+        instance_id: &str,
     ) -> CoreResult<RuntimeState> {
-        let inst = self.resolve_active_instance(cfg);
+        let inst = self
+            .resolve_instance(cfg, instance_id)
+            .ok_or_else(|| CoreError::ConfigError(format!("instance `{instance_id}` not found")))?;
         let uninitialized_default = inst.legacy_prebuilt
             && cfg.instances.is_empty()
             && !cfg.setup_completed
@@ -876,6 +1701,17 @@ impl VmManager {
                 distro: inst.distro,
                 tier: inst.tier,
                 accel: cfg.accel,
+                network_mode: Some(inst.network.mode),
+                guest_ip: Some(if inst.network.mode == NetworkMode::CustomLan {
+                    SLIRP_GUEST_IP.to_string()
+                } else {
+                    inst.network.guest_ip.clone()
+                }),
+                lan_ip: if inst.network.mode == NetworkMode::CustomLan {
+                    Some(inst.network.guest_ip.clone())
+                } else {
+                    None
+                },
                 ..Default::default()
             });
         };
@@ -894,7 +1730,43 @@ impl VmManager {
                 ..Default::default()
             });
         }
+        if !rt.state.is_active() {
+            rt.network_mode = Some(inst.network.mode);
+            rt.guest_ip = Some(if inst.network.mode == NetworkMode::CustomLan {
+                SLIRP_GUEST_IP.to_string()
+            } else {
+                inst.network.guest_ip.clone()
+            });
+            rt.lan_ip = if inst.network.mode == NetworkMode::CustomLan {
+                Some(inst.network.guest_ip.clone())
+            } else {
+                None
+            };
+        } else {
+            if rt.network_mode.is_none() {
+                rt.network_mode = Some(inst.network.mode);
+            }
+            if rt.guest_ip.is_none() {
+                rt.guest_ip = Some(if inst.network.mode == NetworkMode::CustomLan {
+                    SLIRP_GUEST_IP.to_string()
+                } else {
+                    inst.network.guest_ip.clone()
+                });
+            }
+            if rt.lan_ip.is_none() && inst.network.mode == NetworkMode::CustomLan {
+                rt.lan_ip = Some(inst.network.guest_ip.clone());
+            }
+        }
         Ok(rt)
+    }
+
+    pub fn read_runtime_state_with(
+        &self,
+        cfg: &VmConfig,
+        paths: &AppPaths,
+    ) -> CoreResult<RuntimeState> {
+        let inst = self.resolve_active_instance(cfg);
+        self.read_runtime_state_for(cfg, paths, &inst.id)
     }
 
     pub fn read_runtime_state(&self) -> CoreResult<RuntimeState> {
@@ -912,6 +1784,7 @@ impl VmManager {
         let target = paths.instance_runtime_state_file(id);
         atomic_write_json(&target, state)?;
         restrict_file_to_current_user(&target);
+        self.emit_event(VmEventKind::Runtime);
         Ok(())
     }
 
@@ -935,11 +1808,23 @@ impl VmManager {
         AgentClient::new(port, token)
     }
 
-    /// Return a pooled `AgentClient` reusing HTTP keep-alive connections for unchanged `(port, token)`.
+    /// Return a pooled `AgentClient` reusing HTTP keep-alive connections for unchanged `(instance, port, token)`.
     pub async fn cached_agent_client_for(&self, port: u16, token: &str) -> CoreResult<AgentClient> {
+        let active_id = self.active_instance_id_or_default();
+        self.cached_agent_client_for_instance(&active_id, port, token)
+            .await
+    }
+
+    async fn cached_agent_client_for_instance(
+        &self,
+        instance_id: &str,
+        port: u16,
+        token: &str,
+    ) -> CoreResult<AgentClient> {
         {
-            let session = self.session.lock().await;
-            if let Some((c_port, ref c_token, ref client)) = session.cached_agent
+            let sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get(instance_id)
+                && let Some((c_port, ref c_token, ref client)) = session.cached_agent
                 && c_port == port
                 && c_token == token
             {
@@ -947,18 +1832,54 @@ impl VmManager {
             }
         }
         let client = AgentClient::new(port, token)?;
-        let mut session = self.session.lock().await;
-        session.cached_agent = Some((port, token.to_string(), client.clone()));
+        let mut sessions = self.sessions.lock().await;
+        sessions
+            .entry(instance_id.to_string())
+            .or_default()
+            .cached_agent = Some((port, token.to_string(), client.clone()));
         Ok(client)
     }
 
-    /// Fetch live `HealthSnapshot` using an already-resolved `RuntimeState` and pooled `AgentClient`.
+    /// Fetch live `HealthSnapshot` using channel-cached health (age < 6s) when available,
+    /// falling back to HTTP `/v1/healthz`, and subtracting balloon-reclaimed memory.
     pub async fn guest_health_for_runtime(&self, rt: &RuntimeState) -> CoreResult<HealthSnapshot> {
         if !matches!(rt.state, VmState::Running | VmState::Starting) {
             return Err(CoreError::AgentError {
                 status: None,
                 message: format!("VM is not running (state: {})", rt.state),
             });
+        }
+        let inst_id = if rt.instance_id.is_empty() {
+            "default"
+        } else {
+            rt.instance_id.as_str()
+        };
+        let balloon_for_correction = match self.cached_balloon_state_for(inst_id).await {
+            Some(b) => Some(b),
+            None if rt.state == VmState::Running && rt.qmp_port.is_some() => {
+                match self.balloon_state().await {
+                    Ok(Some(b)) => Some(b),
+                    _ => {
+                        let sessions = self.sessions.lock().await;
+                        sessions.get(inst_id).and_then(|s| s.last_balloon)
+                    }
+                }
+            }
+            None => {
+                let sessions = self.sessions.lock().await;
+                sessions.get(inst_id).and_then(|s| s.last_balloon)
+            }
+        };
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get(inst_id)
+                && let Some((at, ref snap)) = session.channel_health
+                && at.elapsed() < CHANNEL_HEALTH_MAX_AGE
+            {
+                let mut out = snap.clone();
+                apply_balloon_memory_correction(&mut out, balloon_for_correction);
+                return Ok(out);
+            }
         }
         let port = rt.agent_port.ok_or_else(|| CoreError::AgentError {
             status: None,
@@ -971,11 +1892,14 @@ impl VmManager {
                 status: None,
                 message: "VM is not running (no agent_token in runtime.json)".into(),
             })?;
-        let client = self.cached_agent_client_for(port, token).await?;
+        let client = self
+            .cached_agent_client_for_instance(inst_id, port, token)
+            .await?;
         let wire = client.healthz().await?;
         let now = Instant::now();
 
-        let mut session = self.session.lock().await;
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions.entry(inst_id.to_string()).or_default();
         let (rx_bps, tx_bps) = match session.last_net_sample {
             Some((prev_time, prev_rx, prev_tx)) => {
                 let dt = now.duration_since(prev_time).as_secs_f64().max(0.1);
@@ -986,8 +1910,144 @@ impl VmManager {
             None => (0, 0),
         };
         session.last_net_sample = Some((now, wire.network.rx_bytes, wire.network.tx_bytes));
+        drop(sessions);
 
-        Ok(HealthSnapshot::from_agent_wire(&wire, rx_bps, tx_bps))
+        let mut snap = HealthSnapshot::from_agent_wire(&wire, rx_bps, tx_bps);
+        apply_balloon_memory_correction(&mut snap, balloon_for_correction);
+        Ok(snap)
+    }
+
+    async fn cached_balloon_state_for(&self, instance_id: &str) -> Option<BalloonState> {
+        let sessions = self.sessions.lock().await;
+        sessions
+            .get(instance_id)
+            .and_then(|s| s.balloon_cache)
+            .filter(|(at, _)| at.elapsed() < BALLOON_CACHE_MAX_AGE)
+            .map(|(_, b)| b)
+    }
+
+    /// Query current `virtio-balloon-pci` state on the active VM (cached for at most 5 seconds).
+    pub async fn balloon_state(&self) -> CoreResult<Option<BalloonState>> {
+        let rt = self.read_runtime_state()?;
+        if rt.state != VmState::Running {
+            return Ok(None);
+        }
+        let inst_id = if rt.instance_id.is_empty() {
+            "default"
+        } else {
+            rt.instance_id.as_str()
+        };
+        if let Some(cached) = self.cached_balloon_state_for(inst_id).await {
+            return Ok(Some(cached));
+        }
+        let cfg = self.load_config()?;
+        let configured_mb = self
+            .resolve_instance(&cfg, inst_id)
+            .map(|i| i.memory_mb as u64)
+            .unwrap_or(cfg.memory_mb as u64);
+        let qmp = self.get_ready_qmp(&rt).await?;
+        let actual_bytes = qmp.query_balloon().await?;
+        let actual_mb = actual_bytes / BYTES_PER_MIB;
+        let state = BalloonState {
+            configured_mb,
+            actual_mb,
+            reclaimed_mb: compute_reclaimed_mb(configured_mb, actual_mb),
+        };
+        let changed = {
+            let mut sessions = self.sessions.lock().await;
+            let session = sessions.entry(inst_id.to_string()).or_default();
+            session.configured_memory_mb = configured_mb;
+            let prev = session.last_balloon;
+            session.last_balloon = Some(state);
+            session.balloon_cache = Some((Instant::now(), state));
+            prev != Some(state)
+        };
+        if changed {
+            self.emit_event(VmEventKind::Balloon);
+        }
+        Ok(Some(state))
+    }
+
+    /// Inflate or deflate guest `virtio-balloon-pci` devices across all running VMs for idle reclaim.
+    pub async fn set_idle_reclaim(&self, idle: bool) -> CoreResult<Option<BalloonState>> {
+        let cfg = self.load_config()?;
+        let paths = self.effective_paths_for(&cfg);
+        let ids: Vec<String> = if cfg.instances.is_empty() {
+            vec![self.resolve_active_instance(&cfg).id]
+        } else {
+            cfg.instances.iter().map(|i| i.id.clone()).collect()
+        };
+        let mut last_result = None;
+        for id in ids {
+            let Ok(rt) = self.read_runtime_state_for(&cfg, &paths, &id) else {
+                continue;
+            };
+            if rt.state != VmState::Running {
+                continue;
+            }
+            if let Ok(res) = self.set_idle_reclaim_for_instance(&cfg, &rt, idle).await {
+                last_result = res;
+            }
+        }
+        Ok(last_result)
+    }
+
+    async fn set_idle_reclaim_for_instance(
+        &self,
+        cfg: &VmConfig,
+        rt: &RuntimeState,
+        idle: bool,
+    ) -> CoreResult<Option<BalloonState>> {
+        let inst_id = if rt.instance_id.is_empty() {
+            "default"
+        } else {
+            rt.instance_id.as_str()
+        };
+        let configured_mb = {
+            let mut sessions = self.sessions.lock().await;
+            let session = sessions.entry(inst_id.to_string()).or_default();
+            let fallback = self
+                .resolve_instance(cfg, inst_id)
+                .map(|i| i.memory_mb as u64)
+                .unwrap_or(cfg.memory_mb as u64);
+            if session.configured_memory_mb == 0 {
+                session.configured_memory_mb = fallback;
+            }
+            if !idle
+                && !session.idle_reclaim_active
+                && let Some((_, cached)) = session.balloon_cache
+                && cached.reclaimed_mb == 0
+            {
+                return Ok(Some(cached));
+            }
+            session.configured_memory_mb
+        };
+
+        let target_mb = if idle {
+            let _ = self.balloon_state().await;
+            let hz = self.guest_health_for_runtime(rt).await?;
+            compute_idle_balloon_target_mb(configured_mb, hz.ram_used_mb)
+        } else {
+            configured_mb
+        };
+
+        let qmp = self.get_ready_qmp(rt).await?;
+        qmp.balloon(target_mb * BYTES_PER_MIB).await?;
+        let requested = BalloonState {
+            configured_mb,
+            actual_mb: target_mb,
+            reclaimed_mb: compute_reclaimed_mb(configured_mb, target_mb),
+        };
+        {
+            let mut sessions = self.sessions.lock().await;
+            let session = sessions.entry(inst_id.to_string()).or_default();
+            session.configured_memory_mb = configured_mb;
+            session.idle_reclaim_active = idle;
+            session.balloon_cache = None;
+            session.last_balloon = Some(requested);
+        }
+        self.emit_event(VmEventKind::Balloon);
+        Ok(Some(requested))
     }
 
     /// Fetch live `HealthSnapshot` from Guest Agent, computing RX/TX bytes-per-second deltas.
@@ -996,39 +2056,61 @@ impl VmManager {
         self.guest_health_for_runtime(&rt).await
     }
 
-    /// Reconcile runtime status using an already-loaded `VmConfig` and `AppPaths` to avoid extra disk I/O.
-    pub async fn status_with(&self, cfg: &VmConfig, paths: &AppPaths) -> CoreResult<RuntimeState> {
-        let mut rt = self.read_runtime_state_with(cfg, paths)?;
-        let mut session = self.session.lock().await;
-
+    /// Reconcile runtime status for a specific VM instance.
+    pub async fn status_for_instance(
+        &self,
+        cfg: &VmConfig,
+        paths: &AppPaths,
+        instance_id: &str,
+    ) -> CoreResult<RuntimeState> {
+        let mut rt = self.read_runtime_state_for(cfg, paths, instance_id)?;
         let mut died = false;
-        if let Some(ref mut child) = session.child {
-            if let Ok(Some(_exit_status)) = child.try_wait() {
-                session.child = None;
-                session.job = None;
-                session.qmp = None;
-                session.cached_agent = None;
-                session.last_net_sample = None;
-                died = true;
-            }
-        } else if rt.state.is_active() {
-            match rt.qemu_pid {
-                Some(pid) if is_pid_alive(pid) => {}
-                _ => {
-                    session.cached_agent = None;
-                    session.last_net_sample = None;
-                    died = true;
+
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(instance_id) {
+                if let Some(ref mut child) = session.child {
+                    if let Ok(Some(_exit_status)) = child.try_wait() {
+                        session.child = None;
+                        session.job = None;
+                        session.qmp = None;
+                        session.cached_agent = None;
+                        session.last_net_sample = None;
+                        session.balloon_cache = None;
+                        session.last_balloon = None;
+                        session.channel_health = None;
+                        session.idle_reclaim_active = false;
+                        abort_background_tasks(session);
+                        died = true;
+                    }
+                } else if rt.state.is_active() {
+                    match rt.qemu_pid {
+                        Some(pid) if is_pid_alive(pid) => {}
+                        _ => {
+                            session.cached_agent = None;
+                            session.last_net_sample = None;
+                            session.balloon_cache = None;
+                            session.last_balloon = None;
+                            session.channel_health = None;
+                            session.idle_reclaim_active = false;
+                            abort_background_tasks(session);
+                            died = true;
+                        }
+                    }
+                }
+            } else if rt.state.is_active() {
+                match rt.qemu_pid {
+                    Some(pid) if is_pid_alive(pid) => {}
+                    _ => {
+                        died = true;
+                    }
                 }
             }
         }
 
         if died {
-            let id = if rt.instance_id.is_empty() {
-                "default"
-            } else {
-                rt.instance_id.as_str()
-            }
-            .to_string();
+            self.set_instance_channel(instance_id, None);
+            self.lan_hub.leave_all_for(instance_id).await;
             rt.state = VmState::Stopped;
             rt.qemu_pid = None;
             rt.agent_token = None;
@@ -1037,31 +2119,64 @@ impl VmManager {
             rt.ssh_port = None;
             rt.novnc_port = None;
             rt.rdp_port = None;
-            let _ = fs::remove_file(paths.instance_fw_cfg_file(&id));
-            let _ = fs::remove_file(paths.instance_qemu_pid_file(&id));
+            rt.agent_channel_port = None;
+            rt.boot_ms = None;
+            let _ = fs::remove_file(paths.instance_fw_cfg_file(instance_id));
+            let _ = fs::remove_file(paths.instance_qemu_pid_file(instance_id));
             let _ = self.persist_runtime_state(paths, &rt);
         }
 
         Ok(rt)
     }
 
-    /// Migrate heavy storage (`images/`, `vm/`, `downloads/`) to a new directory while VM is stopped,
+    /// Reconcile runtime status using an already-loaded `VmConfig` and `AppPaths` to avoid extra disk I/O.
+    pub async fn status_with(&self, cfg: &VmConfig, paths: &AppPaths) -> CoreResult<RuntimeState> {
+        let inst = self.resolve_active_instance(cfg);
+        self.status_for_instance(cfg, paths, &inst.id).await
+    }
+
+    /// Reconcile all configured VM instances, returning `(instance_id -> VmState, live_qemu_pids)`.
+    pub async fn all_instance_states(
+        &self,
+        cfg: &VmConfig,
+        paths: &AppPaths,
+    ) -> (HashMap<String, VmState>, Vec<u32>) {
+        let mut states = HashMap::new();
+        let mut pids = Vec::new();
+        let ids: Vec<String> = if cfg.instances.is_empty() {
+            vec![self.resolve_active_instance(cfg).id]
+        } else {
+            cfg.instances.iter().map(|i| i.id.clone()).collect()
+        };
+        for id in ids {
+            if let Ok(rt) = self.status_for_instance(cfg, paths, &id).await {
+                if rt.state.is_active()
+                    && let Some(pid) = rt.qemu_pid
+                {
+                    pids.push(pid);
+                }
+                states.insert(id, rt.state);
+            }
+        }
+        (states, pids)
+    }
+
+    /// Migrate heavy storage (`images/`, `vm/`, `downloads/`) to a new directory while all VMs are stopped,
     /// and rebase `system.qcow2` to a relative `../images/<backing_filename>` reference.
     pub async fn migrate_storage_dir(&self, new_dir: &Path) -> CoreResult<VmConfig> {
-        let _life_guard = self.lifecycle_lock.lock().await;
+        let _storage_guard = self.storage_lock.write().await;
         let _inst_guard = self.acquire_transient_lock()?;
-
-        let rt = self.status().await?;
-        if rt.state.is_active() {
-            return Err(CoreError::InvalidStateTransition {
-                from: rt.state,
-                to: VmState::Resetting,
-                action: "migrate_storage_dir requires VM to be stopped".into(),
-            });
-        }
 
         let cfg = self.load_config()?;
         let old_paths = resolve_paths_with_config(&self.base_paths, &cfg);
+        let (states, _) = self.all_instance_states(&cfg, &old_paths).await;
+        if let Some((_, active_state)) = states.iter().find(|(_, st)| st.is_active()) {
+            return Err(CoreError::InvalidStateTransition {
+                from: *active_state,
+                to: VmState::Resetting,
+                action: "migrate_storage_dir requires all VMs to be stopped".into(),
+            });
+        }
         let new_dir_owned = new_dir.to_path_buf();
         let old_paths_clone = old_paths.clone();
         let migrated = tokio::task::spawn_blocking(move || {
@@ -1146,7 +2261,7 @@ impl VmManager {
             .custom_storage_dir()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let saved = mutate_config(&self.base_paths, |cfg_mut| {
+        let saved = self.mutate_config(|cfg_mut| {
             cfg_mut.storage_dir = new_storage_str;
             Ok(())
         })?;
@@ -1194,7 +2309,8 @@ impl VmManager {
     where
         F: FnMut(crate::arch::DownloadProgress) + Send,
     {
-        let _life_guard = self.lifecycle_lock.lock().await;
+        let _storage_guard = self.storage_lock.read().await;
+        let _prov_guard = self.provision_lock.lock().await;
         let _inst_guard = self.acquire_transient_lock()?;
 
         let cfg = self.load_config()?;
@@ -1278,11 +2394,14 @@ impl VmManager {
                             } else {
                                 vec![ToolkitId::NetCore, ToolkitId::PacketSec]
                             },
+                            custom_packages: vec![],
                             vcpus: updated_cfg.vcpus,
                             memory_mb: updated_cfg.memory_mb,
                             provisioned: true,
                             legacy_prebuilt: true,
                             created_at: Utc::now().to_rfc3339(),
+                            guest_username: "ntsc".to_string(),
+                            network: VmNetworkConfig::default(),
                         });
                         updated_cfg.active_instance_id = inst_id_owned;
                     } else if let Some(active) = updated_cfg.active_instance_mut() {
@@ -1370,11 +2489,14 @@ impl VmManager {
                             } else {
                                 vec![ToolkitId::NetCore, ToolkitId::PacketSec]
                             },
+                            custom_packages: vec![],
                             vcpus: cfg_mut.vcpus,
                             memory_mb: cfg_mut.memory_mb,
                             provisioned: true,
                             legacy_prebuilt: true,
                             created_at: Utc::now().to_rfc3339(),
+                            guest_username: "ntsc".to_string(),
+                            network: VmNetworkConfig::default(),
                         });
                         cfg_mut.active_instance_id = inst_id_owned;
                     } else if let Some(active) = cfg_mut.active_instance_mut() {
@@ -1446,7 +2568,6 @@ impl VmManager {
                 let _ = self.apply_qmp_hostfwd_remove(&rt, prev).await;
             }
             if rule.enabled {
-                check_host_port_available(rule.protocol, &rule.bind_addr, rule.host_port)?;
                 self.apply_qmp_hostfwd_add(&rt, &rule).await?;
             }
         } else if rule.enabled {
@@ -1455,7 +2576,7 @@ impl VmManager {
 
         upsert_port_forward(&mut cfg, rule.clone(), confirm_lan_exposure)?;
         let rule_clone = rule;
-        let saved = mutate_config(&self.base_paths, |cfg_mut| {
+        let saved = self.mutate_config(|cfg_mut| {
             upsert_port_forward(cfg_mut, rule_clone, confirm_lan_exposure)
         })?;
 
@@ -1470,6 +2591,7 @@ impl VmManager {
                 .collect();
             let _ = self.persist_runtime_state(&paths, &updated_rt);
         }
+        self.emit_event(VmEventKind::Runtime);
 
         Ok(saved.port_forwards)
     }
@@ -1487,7 +2609,7 @@ impl VmManager {
         }
 
         let id_owned = id.to_string();
-        let saved = mutate_config(&self.base_paths, |cfg_mut| {
+        let saved = self.mutate_config(|cfg_mut| {
             remove_config_pf(cfg_mut, &id_owned);
             Ok(())
         })?;
@@ -1503,6 +2625,7 @@ impl VmManager {
                 .collect();
             let _ = self.persist_runtime_state(&paths, &updated_rt);
         }
+        self.emit_event(VmEventKind::Runtime);
 
         Ok(saved.port_forwards)
     }
@@ -1528,18 +2651,13 @@ impl VmManager {
         let rt = self.read_runtime_state()?;
         if rt.state == VmState::Running {
             if enabled {
-                check_host_port_available(
-                    rule_clone.protocol,
-                    &rule_clone.bind_addr,
-                    rule_clone.host_port,
-                )?;
                 self.apply_qmp_hostfwd_add(&rt, &rule_clone).await?;
             } else {
                 self.apply_qmp_hostfwd_remove(&rt, &rule_clone).await?;
             }
         }
         let id_owned = id.to_string();
-        let saved = mutate_config(&self.base_paths, |cfg_mut| {
+        let saved = self.mutate_config(|cfg_mut| {
             let Some(item) = cfg_mut.port_forwards.iter_mut().find(|r| r.id == id_owned) else {
                 return Err(CoreError::ConfigError(format!(
                     "port forward `{id_owned}` not found"
@@ -1560,6 +2678,7 @@ impl VmManager {
                 .collect();
             let _ = self.persist_runtime_state(&paths, &updated_rt);
         }
+        self.emit_event(VmEventKind::Runtime);
 
         Ok(saved.port_forwards)
     }
@@ -1571,27 +2690,41 @@ impl VmManager {
         export_diagnostic_bundle(&paths, dest_zip, Some(&doctor))
     }
 
-    /// Start the VM detached without binding to a process-scoped JobObject.
-    ///
-    /// Used by one-shot CLI `ntscvm vm start` so QEMU remains running after the CLI exits
-    /// and can later be controlled by `ntscvm exec`, `ntscvm port add`, and `ntscvm vm stop`.
-    /// Long-lived hosts (Tauri GUI, `ntscvm vm start --foreground`) use `VmLifecycle::start()`
-    /// which binds QEMU to a Windows `JobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+    /// Start the active VM detached without binding to a process-scoped JobObject.
     pub async fn start_detached(&self) -> CoreResult<RuntimeState> {
-        self.start_internal(false).await
+        let active_id = self.active_instance_id_or_default();
+        self.start_internal_for(&active_id, false).await
     }
 
-    async fn start_internal(&self, bind_job_object: bool) -> CoreResult<RuntimeState> {
-        let _life_guard = self.lifecycle_lock.lock().await;
+    /// Start a specific VM instance bound to this process's `JobObject`.
+    pub async fn start_instance(&self, instance_id: &str) -> CoreResult<RuntimeState> {
+        self.start_internal_for(instance_id, true).await
+    }
+
+    /// Start a specific VM instance detached (for CLI multi-VM concurrent launches).
+    pub async fn start_instance_detached(&self, instance_id: &str) -> CoreResult<RuntimeState> {
+        self.start_internal_for(instance_id, false).await
+    }
+
+    async fn start_internal_for(
+        &self,
+        instance_id: &str,
+        bind_job_object: bool,
+    ) -> CoreResult<RuntimeState> {
+        let _storage_guard = self.storage_lock.read().await;
+        let inst_mutex = self.instance_lock(instance_id);
+        let _vm_guard = inst_mutex.lock().await;
         let _inst_guard = self.acquire_transient_lock()?;
 
         let cfg = self.load_config()?;
         validate_config(&cfg)?;
         let paths = resolve_paths_with_config(&self.base_paths, &cfg);
         paths.ensure_dirs()?;
-        let inst = self.resolve_active_instance(&cfg);
+        let inst = self
+            .resolve_instance(&cfg, instance_id)
+            .ok_or_else(|| CoreError::ConfigError(format!("instance `{instance_id}` not found")))?;
 
-        let current = self.status().await?;
+        let current = self.status_for_instance(&cfg, &paths, &inst.id).await?;
         if current.state == VmState::Running {
             return Ok(current);
         }
@@ -1663,40 +2796,162 @@ impl VmManager {
             let _ = fs::remove_file(&pid_file);
         }
 
-        let excluded_ports: Vec<u16> = cfg
+        let mut excluded_ports: Vec<u16> = cfg
             .port_forwards
             .iter()
             .filter(|r| r.enabled)
             .map(|r| r.host_port)
             .collect();
-        let eph = allocate_distinct_ephemeral_ports("127.0.0.1", 5, &excluded_ports)?;
+        for other in &cfg.instances {
+            if other.id == inst.id {
+                continue;
+            }
+            if let Ok(other_rt) = self.read_runtime_state_for(&cfg, &paths, &other.id)
+                && other_rt.state.is_active()
+            {
+                for p in [
+                    other_rt.qmp_port,
+                    other_rt.agent_port,
+                    other_rt.ssh_port,
+                    other_rt.novnc_port,
+                    other_rt.rdp_port,
+                    other_rt.agent_channel_port,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !excluded_ports.contains(&p) {
+                        excluded_ports.push(p);
+                    }
+                }
+            }
+        }
+        let eph = allocate_distinct_ephemeral_ports("127.0.0.1", 6, &excluded_ports)?;
         let qmp_port = eph[0];
         let agent_port = eph[1];
         let ssh_port = eph[2];
         // Always allocate noVNC + RDP forwards so live post-boot Desktop toolkit installs work without reboot.
         let novnc_port = Some(eph[3]);
         let rdp_port = Some(eph[4]);
+        let agent_channel_port = eph[5];
+
+        let net_cfg = validate_vm_network_config(&inst.network).unwrap_or_default();
+        let (
+            primary_subnet,
+            primary_ip,
+            primary_gw,
+            primary_dns,
+            restrict_outbound,
+            lan_nic,
+            fw_lan,
+        ) = match net_cfg.mode {
+            NetworkMode::Nat => {
+                let (gw, dns) =
+                    derive_subnet_gateway_dns(&net_cfg.subnet_cidr).unwrap_or_else(|_| {
+                        (SLIRP_HOST_GATEWAY_IP.to_string(), SLIRP_DNS_IP.to_string())
+                    });
+                (
+                    net_cfg.subnet_cidr.clone(),
+                    net_cfg.guest_ip.clone(),
+                    gw,
+                    dns,
+                    false,
+                    None,
+                    (None, None, None),
+                )
+            }
+            NetworkMode::Sandbox => {
+                let (gw, dns) =
+                    derive_subnet_gateway_dns(&net_cfg.subnet_cidr).unwrap_or_else(|_| {
+                        (SLIRP_HOST_GATEWAY_IP.to_string(), SLIRP_DNS_IP.to_string())
+                    });
+                (
+                    net_cfg.subnet_cidr.clone(),
+                    net_cfg.guest_ip.clone(),
+                    gw,
+                    dns,
+                    true,
+                    None,
+                    (None, None, None),
+                )
+            }
+            NetworkMode::CustomLan => {
+                let (lan_mac_bytes, lan_mac_str) = effective_lan_mac(&inst.id);
+                let probe_udp = std::net::UdpSocket::bind("127.0.0.1:0").map_err(|e| {
+                    CoreError::QemuProcessError(format!(
+                        "failed to reserve local UDP port for LAN NIC: {e}"
+                    ))
+                })?;
+                let local_port = probe_udp.local_addr()?.port();
+                drop(probe_udp);
+                let hub_port = self
+                    .lan_hub
+                    .join_segment(&net_cfg.lan_segment, &inst.id, local_port, lan_mac_bytes)
+                    .await?;
+                (
+                    SLIRP_SUBNET_CIDR.to_string(),
+                    SLIRP_GUEST_IP.to_string(),
+                    SLIRP_HOST_GATEWAY_IP.to_string(),
+                    SLIRP_DNS_IP.to_string(),
+                    !net_cfg.allow_internet,
+                    Some(QemuLanNic {
+                        hub_port,
+                        local_port,
+                        mac_address: lan_mac_str.clone(),
+                    }),
+                    (
+                        Some(net_cfg.subnet_cidr.clone()),
+                        Some(net_cfg.guest_ip.clone()),
+                        Some(lan_mac_str),
+                    ),
+                )
+            }
+        };
+        let primary_mac = effective_primary_mac(&inst.id, &net_cfg);
+        let fw_cfg_network = FwCfgNetwork {
+            mode: net_cfg.mode,
+            primary_subnet_cidr: primary_subnet.clone(),
+            primary_ip: primary_ip.clone(),
+            primary_gateway: primary_gw.clone(),
+            primary_dns: primary_dns.clone(),
+            primary_mac: primary_mac.clone(),
+            lan_subnet_cidr: fw_lan.0,
+            lan_ip: fw_lan.1.clone(),
+            lan_mac: fw_lan.2,
+        };
 
         let agent_token = generate_agent_token();
         let secrets = load_or_create_secrets(&paths)?;
+        let guest_user = inst.effective_guest_username().to_string();
+        let root_password = get_or_create_instance_root_password(&paths, &inst.id)?;
+        let guest_hostname = derive_guest_hostname(&inst.name, "ntscvm");
         let ssh_pub_keys = collect_ssh_public_keys(
             &paths,
             cfg.import_host_ssh_keys,
             &cfg.custom_ssh_public_keys,
         )?;
-        write_ssh_config(&paths, ssh_port)?;
+        if inst.id == cfg.active_instance_id {
+            write_ssh_config(&paths, ssh_port, &guest_user)?;
+        }
 
         let fw_cfg = FwCfgPayload {
             schema_version: 1,
             agent_token: agent_token.clone(),
             ssh_public_keys: ssh_pub_keys,
-            hostname: "ntscvm".into(),
+            hostname: guest_hostname,
             desktop_mode: cfg.default_desktop_mode,
-            host_proxy_port: cfg.host_proxy_port,
-            auto_apt_mirror: cfg.apt_mirror == "auto",
+            host_proxy_port: if restrict_outbound {
+                None
+            } else {
+                cfg.host_proxy_port
+            },
+            auto_apt_mirror: !restrict_outbound && cfg.apt_mirror == "auto",
             vnc_password: Some(secrets.vnc_password),
             rdp_password: Some(secrets.rdp_password),
+            guest_username: guest_user.clone(),
+            root_password: Some(root_password),
             distro: inst.distro,
+            network: Some(fw_cfg_network),
         };
         let fw_cfg_path = paths.instance_fw_cfg_file(&inst.id);
         atomic_write_json(&fw_cfg_path, &fw_cfg)?;
@@ -1758,21 +3013,17 @@ impl VmManager {
         }
 
         let active_accel = cfg.accel.resolve(doctor.whpx_available);
-        let spec = QemuLaunchSpec {
-            accel: active_accel,
-            vcpus: inst.vcpus,
-            memory_mb: inst.memory_mb,
-            system_disk: sys_disk,
-            home_disk,
-            fw_cfg_path,
-            serial_log,
-            pid_file,
-            qmp_port,
-            agent_port,
-            initial_forwards,
-            mac_address: QemuLaunchSpec::DEFAULT_MAC.to_string(),
+        let initial_direct_boot = if cfg.fast_boot {
+            load_valid_direct_boot(&paths, &inst.id).map(|(db, _)| db)
+        } else {
+            None
         };
-        let args = build_qemu_args(&spec);
+        let mut attempt_mode = if initial_direct_boot.is_some() {
+            BootMode::Direct
+        } else {
+            BootMode::Firmware
+        };
+        let mut attempt_direct_boot = initial_direct_boot;
 
         let mut starting_state = RuntimeState {
             state: VmState::Starting,
@@ -1791,121 +3042,356 @@ impl VmManager {
             error_message: None,
             provisioning_stage: None,
             active_forwards: applied_user_forwards,
+            boot_mode: Some(attempt_mode),
+            boot_ms: None,
+            agent_channel_port: Some(agent_channel_port),
+            network_mode: Some(net_cfg.mode),
+            guest_ip: Some(primary_ip.clone()),
+            lan_ip: fw_lan.1.clone(),
         };
-        self.persist_runtime_state(&paths, &starting_state)?;
 
-        let mut cmd = TokioCommand::new(&qemu_bin);
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        loop {
+            let spec = QemuLaunchSpec {
+                accel: active_accel,
+                vcpus: inst.vcpus,
+                memory_mb: inst.memory_mb,
+                system_disk: sys_disk.clone(),
+                home_disk: home_disk.clone(),
+                fw_cfg_path: fw_cfg_path.clone(),
+                serial_log: serial_log.clone(),
+                pid_file: pid_file.clone(),
+                qmp_port,
+                agent_port,
+                agent_channel_port,
+                initial_forwards: initial_forwards.clone(),
+                mac_address: primary_mac.clone(),
+                direct_boot: attempt_direct_boot.clone(),
+                subnet_cidr: primary_subnet.clone(),
+                gateway_ip: primary_gw.clone(),
+                dns_ip: primary_dns.clone(),
+                guest_ip: primary_ip.clone(),
+                restrict_outbound,
+                lan_nic: lan_nic.clone(),
+            };
+            let args = build_qemu_args(&spec);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| CoreError::QemuProcessError(format!("failed to spawn QEMU: {e}")))?;
+            starting_state.boot_mode = Some(attempt_mode);
+            starting_state.boot_ms = None;
+            starting_state.qemu_pid = None;
+            self.persist_runtime_state(&paths, &starting_state)?;
 
-        let job = if bind_job_object {
-            match guard_tokio_child(&child) {
-                Ok(j) => Some(j),
+            let mut cmd = TokioCommand::new(&qemu_bin);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+
+            let spawn_started = Instant::now();
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| CoreError::QemuProcessError(format!("failed to spawn QEMU: {e}")))?;
+
+            let job = if bind_job_object {
+                match guard_tokio_child(&child) {
+                    Ok(j) => Some(j),
+                    Err(err) => {
+                        let _ = child.kill().await;
+                        self.record_boot_failure(&paths, &mut starting_state, err.to_string());
+                        return Err(err);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let pid = child.id();
+            starting_state.qemu_pid = pid;
+            self.persist_runtime_state(&paths, &starting_state)?;
+
+            let _ = append_event(
+                &self.base_paths,
+                "info",
+                "vm",
+                if bind_job_object {
+                    "QEMU process spawned and bound to JobObject"
+                } else {
+                    "QEMU process spawned (detached CLI mode)"
+                },
+                serde_json::json!({
+                    "pid": pid,
+                    "qmp_port": qmp_port,
+                    "agent_port": agent_port,
+                    "agent_channel_port": agent_channel_port,
+                    "accel": active_accel,
+                    "boot_mode": attempt_mode,
+                }),
+            );
+
+            let qmp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), qmp_port);
+            let qmp = match QmpClient::connect_with_retry(
+                qmp_addr,
+                Duration::from_secs(10),
+                DEFAULT_QMP_COMMAND_TIMEOUT,
+            )
+            .await
+            {
+                Ok(client) => Arc::new(client),
                 Err(err) => {
+                    if let Some(ref j) = job {
+                        let _ = j.terminate(1);
+                    }
                     let _ = child.kill().await;
+                    let exited = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
+                    if exited.is_err() {
+                        self.lan_hub.leave_all_for(&inst.id).await;
+                        let msg =
+                            format!("QEMU did not exit within 8s after QMP connect failure: {err}");
+                        self.record_boot_failure(&paths, &mut starting_state, msg.clone());
+                        return Err(CoreError::QemuProcessError(msg));
+                    }
+                    if decide_boot_fallback(attempt_mode, true) == Some(BootMode::Firmware) {
+                        invalidate_boot_cache_as_bad(&paths, &inst.id);
+                        let _ = append_event(
+                            &self.base_paths,
+                            "warn",
+                            "vm",
+                            "Direct kernel boot QMP connect failed; falling back to firmware boot",
+                            serde_json::json!({ "instance_id": inst.id, "error": err.to_string() }),
+                        );
+                        attempt_mode = BootMode::Firmware;
+                        attempt_direct_boot = None;
+                        continue;
+                    }
+                    self.lan_hub.leave_all_for(&inst.id).await;
                     self.record_boot_failure(&paths, &mut starting_state, err.to_string());
                     return Err(err);
                 }
-            }
-        } else {
-            None
-        };
+            };
 
-        let pid = child.id();
-        starting_state.qemu_pid = pid;
-        self.persist_runtime_state(&paths, &starting_state)?;
-
-        let _ = append_event(
-            &self.base_paths,
-            "info",
-            "vm",
-            if bind_job_object {
-                "QEMU process spawned and bound to JobObject"
+            // Poll guest Agent /v1/healthz until ready, failing fast if QEMU exits prematurely.
+            let agent = AgentClient::new(agent_port, &agent_token)?;
+            let ready_timeout = if attempt_mode == BootMode::Direct {
+                DKB_BOOT_READY_TIMEOUT
             } else {
-                "QEMU process spawned (detached CLI mode)"
-            },
-            serde_json::json!({ "pid": pid, "qmp_port": qmp_port, "agent_port": agent_port, "accel": active_accel }),
-        );
+                AGENT_BOOT_READY_TIMEOUT
+            };
+            let deadline = Instant::now() + ready_timeout;
+            let mut attempt_failure: Option<String> = None;
 
-        let qmp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), qmp_port);
-        let qmp = match QmpClient::connect_with_retry(
-            qmp_addr,
-            Duration::from_secs(10),
-            DEFAULT_QMP_COMMAND_TIMEOUT,
-        )
-        .await
-        {
-            Ok(client) => client,
-            Err(err) => {
-                if let Some(ref j) = job {
-                    let _ = j.terminate(1);
+            while Instant::now() < deadline {
+                if let Ok(Some(exit_status)) = child.try_wait() {
+                    attempt_failure = Some(format!(
+                        "QEMU exited prematurely during boot with status {exit_status}"
+                    ));
+                    break;
                 }
-                let _ = child.kill().await;
-                self.record_boot_failure(&paths, &mut starting_state, err.to_string());
-                return Err(err);
-            }
-        };
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let poll_cap = remaining.min(Duration::from_secs(5));
+                if let Ok(Ok(hz)) = tokio::time::timeout(poll_cap, agent.healthz()).await
+                    && hz.ready
+                {
+                    let boot_ms = spawn_started.elapsed().as_millis() as u64;
+                    self.sync_embedded_agent_if_outdated(&agent, &guest_user)
+                        .await;
 
-        // Poll guest Agent /v1/healthz until ready, failing fast if QEMU exits prematurely.
-        let agent = AgentClient::new(agent_port, &agent_token)?;
-        let deadline = Instant::now() + AGENT_BOOT_READY_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Ok(Some(exit_status)) = child.try_wait() {
-                let msg = format!("QEMU exited prematurely during boot with status {exit_status}");
+                    let (raw_channel, mut rx) =
+                        AgentChannel::spawn(agent_channel_port, agent_token.clone());
+                    let channel = Arc::new(raw_channel);
+                    let push_visible = self.push_visible.load(Ordering::SeqCst);
+                    let is_active_focus = self.active_instance_id_or_default() == inst.id;
+                    channel.set_rate(if push_visible && is_active_focus {
+                        DEFAULT_HEALTH_INTERVAL_MS
+                    } else {
+                        0
+                    });
+
+                    let task_sessions = Arc::clone(&self.sessions);
+                    let task_events = self.events_tx.clone();
+                    let task_inst_id = inst.id.clone();
+                    let channel_task = tokio::spawn(async move {
+                        while let Some(frame) = rx.recv().await {
+                            match frame {
+                                GuestFrame::Health { data } => {
+                                    let now = Instant::now();
+                                    let mut map = task_sessions.lock().await;
+                                    let guard = map.entry(task_inst_id.clone()).or_default();
+                                    let (rx_bps, tx_bps) = match guard.last_net_sample {
+                                        Some((prev_time, prev_rx, prev_tx)) => {
+                                            let dt = now
+                                                .duration_since(prev_time)
+                                                .as_secs_f64()
+                                                .max(0.1);
+                                            let drx = data.network.rx_bytes.saturating_sub(prev_rx);
+                                            let dtx = data.network.tx_bytes.saturating_sub(prev_tx);
+                                            ((drx as f64 / dt) as u64, (dtx as f64 / dt) as u64)
+                                        }
+                                        None => (0, 0),
+                                    };
+                                    guard.last_net_sample =
+                                        Some((now, data.network.rx_bytes, data.network.tx_bytes));
+                                    let snap =
+                                        HealthSnapshot::from_agent_wire(&data, rx_bps, tx_bps);
+                                    guard.channel_health = Some((now, snap));
+                                    drop(map);
+                                    let _ = task_events.send(VmEventKind::Health);
+                                }
+                                GuestFrame::Event { .. } | GuestFrame::Hello { .. } => {
+                                    let _ = task_events.send(VmEventKind::Health);
+                                }
+                                GuestFrame::Pong { .. } => {}
+                            }
+                        }
+                    });
+
+                    // Background post-boot maintenance: fastboot-v1 trim migration + DKB extraction.
+                    // Never delays `Running`; JoinHandle is aborted on stop/start/reset/delete.
+                    let bg_base_paths = self.base_paths.clone();
+                    let bg_paths = paths.clone();
+                    let bg_inst_id = inst.id.clone();
+                    let bg_agent = agent.clone();
+                    let bg_fast_boot = cfg.fast_boot;
+                    let bg_guest_user = guest_user.clone();
+                    let maintenance_task = tokio::spawn(async move {
+                        run_post_boot_maintenance(
+                            bg_base_paths,
+                            bg_paths,
+                            bg_inst_id,
+                            bg_agent,
+                            bg_fast_boot,
+                            bg_guest_user,
+                        )
+                        .await;
+                    });
+
+                    self.set_instance_channel(&inst.id, Some(Arc::clone(&channel)));
+                    {
+                        let mut sessions = self.sessions.lock().await;
+                        let session = sessions.entry(inst.id.clone()).or_default();
+                        abort_background_tasks(session);
+                        session.child = Some(child);
+                        session.job = job;
+                        session.qmp = Some(qmp);
+                        session.configured_memory_mb = inst.memory_mb as u64;
+                        session.balloon_cache = None;
+                        session.last_balloon = None;
+                        session.idle_reclaim_active = false;
+                        session.channel_health = None;
+                        session.push_visible = push_visible;
+                        session.agent_channel = Some(channel);
+                        session.channel_task = Some(channel_task);
+                        session.maintenance_task = Some(maintenance_task);
+                    }
+                    starting_state.state = VmState::Running;
+                    starting_state.boot_mode = Some(attempt_mode);
+                    starting_state.boot_ms = Some(boot_ms);
+                    self.persist_runtime_state(&paths, &starting_state)?;
+                    let _ = append_event(
+                        &self.base_paths,
+                        "info",
+                        "vm",
+                        "Guest ntscvm-agent ready",
+                        serde_json::json!({
+                            "uptime_sec": hz.uptime_sec,
+                            "boot_mode": attempt_mode,
+                            "boot_ms": boot_ms,
+                        }),
+                    );
+
+                    return Ok(starting_state);
+                }
+                sleep(Duration::from_millis(200)).await;
+            }
+
+            // Terminate QEMU cleanly before fallback or returning error so no zombie holds disk locks.
+            let _ = qmp.quit().await;
+            if let Some(ref j) = job {
+                let _ = j.terminate(1);
+            }
+            let _ = child.kill().await;
+            let exited = tokio::time::timeout(Duration::from_secs(8), child.wait()).await;
+            if exited.is_err() {
+                self.lan_hub.leave_all_for(&inst.id).await;
+                let msg = "QEMU did not exit within 8s during boot teardown; aborting fallback to avoid qcow2 lock race".to_string();
+                let _ = append_event(
+                    &self.base_paths,
+                    "warn",
+                    "vm",
+                    &msg,
+                    serde_json::json!({ "instance_id": inst.id }),
+                );
                 self.record_boot_failure(&paths, &mut starting_state, msg.clone());
                 return Err(CoreError::QemuProcessError(msg));
             }
-            if let Ok(hz) = agent.healthz().await
-                && hz.ready
-            {
-                self.sync_embedded_agent_if_outdated(&agent).await;
-                {
-                    let mut session = self.session.lock().await;
-                    session.child = Some(child);
-                    session.job = job;
-                    session.qmp = Some(qmp);
-                }
-                starting_state.state = VmState::Running;
-                self.persist_runtime_state(&paths, &starting_state)?;
+
+            let msg = attempt_failure.unwrap_or_else(|| {
+                format!(
+                    "VM booted but ntscvm-agent did not become ready within {}s",
+                    ready_timeout.as_secs()
+                )
+            });
+
+            if decide_boot_fallback(attempt_mode, true) == Some(BootMode::Firmware) {
+                invalidate_boot_cache_as_bad(&paths, &inst.id);
                 let _ = append_event(
                     &self.base_paths,
-                    "info",
+                    "warn",
                     "vm",
-                    "Guest ntscvm-agent ready",
-                    serde_json::json!({ "uptime_sec": hz.uptime_sec }),
+                    "Direct kernel boot failed; falling back to firmware boot",
+                    serde_json::json!({ "instance_id": inst.id, "reason": msg }),
                 );
-                return Ok(starting_state);
+                attempt_mode = BootMode::Firmware;
+                attempt_direct_boot = None;
+                continue;
             }
-            sleep(Duration::from_millis(200)).await;
-        }
 
-        // Timed out waiting for guest agent: terminate QEMU cleanly so no zombie holds disk locks!
-        let _ = qmp.quit().await;
-        if let Some(ref j) = job {
-            let _ = j.terminate(1);
+            self.lan_hub.leave_all_for(&inst.id).await;
+            self.record_boot_failure(&paths, &mut starting_state, msg.clone());
+            return Err(CoreError::QemuProcessError(msg));
         }
-        let _ = child.kill().await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    }
 
-        let msg = "VM booted but ntscvm-agent did not become ready within 60s".to_string();
-        self.record_boot_failure(&paths, &mut starting_state, msg.clone());
-        Err(CoreError::QemuProcessError(msg))
+    /// Update the active instance's root password in `secrets.json`, and apply live inside the
+    /// guest via `POST /v1/credentials/root` when the VM is currently `Running`.
+    pub async fn update_root_password(&self, new_password: &str) -> CoreResult<()> {
+        validate_password_secret(new_password)?;
+        let cfg = self.load_config()?;
+        let paths = resolve_paths_with_config(&self.base_paths, &cfg);
+        let inst = self.resolve_active_instance(&cfg);
+        if let Ok(rt) = self.status_with(&cfg, &paths).await
+            && rt.state == VmState::Running
+        {
+            let agent = self.agent_client()?;
+            agent.set_root_password(new_password).await?;
+        }
+        set_instance_root_password(&paths, &inst.id, new_password)?;
+        Ok(())
+    }
+
+    /// Install Zsh + optional completion plugins inside the running guest, write `~/.zshrc`,
+    /// and switch the guest user's login shell to `zsh`.
+    pub async fn setup_zsh_shell(&self) -> CoreResult<ShellSetupResponse> {
+        let agent = self.agent_client()?;
+        agent.setup_zsh_shell().await
+    }
+
+    /// Search available packages inside the running guest's package manager (`apt` / `dnf`).
+    pub async fn search_packages(
+        &self,
+        query: &str,
+        limit: u16,
+    ) -> CoreResult<PackageSearchResponse> {
+        let agent = self.agent_client()?;
+        agent.search_packages(query, limit).await
     }
 
     /// Hot-sync the embedded guest agent files into an already-provisioned VM when the host
     /// app carries a newer `EMBEDDED_AGENT_REV`. No-ops in ~15ms once synced.
-    async fn sync_embedded_agent_if_outdated(&self, agent: &AgentClient) {
+    async fn sync_embedded_agent_if_outdated(&self, agent: &AgentClient, guest_username: &str) {
         let rev_check = agent
             .exec(&ExecRequest {
                 command: "cat /var/lib/ntscvm/agent-rev 2>/dev/null || true".into(),
@@ -1943,10 +3429,45 @@ impl VmManager {
             return;
         }
 
-        let apply_cmd = r#"sudo python3 -c "import json,os,pathlib; p=pathlib.Path('/home/ntsc/.ntscvm-agent-sync.json'); d=json.loads(p.read_text(encoding='utf-8')); root=pathlib.Path('/opt/ntscvm-agent/ntscvm_agent'); root.mkdir(parents=True,exist_ok=True); [root.joinpath(k).write_text(v,encoding='utf-8') for k,v in d['files'].items()]; pathlib.Path('/etc/systemd/system/ntscvm-agent.service').write_text(d['service'],encoding='utf-8'); pathlib.Path('/var/lib/ntscvm').mkdir(parents=True,exist_ok=True); pathlib.Path('/var/lib/ntscvm/agent-rev').write_text(d['rev']+'\n',encoding='utf-8'); p.unlink(missing_ok=True)" && sudo systemctl daemon-reload && (sudo systemd-run --unit=ntscvm-agent-sync-reload --no-block sh -c 'sleep 0.3; systemctl restart ntscvm-agent.service' >/dev/null 2>&1 || sudo nohup sh -c 'sleep 0.3; systemctl restart ntscvm-agent.service' >/dev/null 2>&1 &)"#;
+        let apply_cmd = format!(
+            r#"set -e
+sudo python3 - '{guest_username}' <<'PY'
+import json, os, pathlib, sys
+user = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else "ntsc"
+p = pathlib.Path(f"/home/{{user}}/.ntscvm-agent-sync.json")
+d = json.loads(p.read_text(encoding="utf-8"))
+def atomic_write(dst: pathlib.Path, txt: str) -> None:
+    tmp = dst.with_name(dst.name + ".ntscvm.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(txt)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, dst)
+def fsync_dir(dir_path: pathlib.Path) -> None:
+    fd = os.open(str(dir_path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+root = pathlib.Path("/opt/ntscvm-agent/ntscvm_agent")
+root.mkdir(parents=True, exist_ok=True)
+for name, content in d["files"].items():
+    atomic_write(root / name, content)
+fsync_dir(root)
+svc = pathlib.Path("/etc/systemd/system/ntscvm-agent.service")
+atomic_write(svc, d["service"])
+fsync_dir(svc.parent)
+sv = pathlib.Path("/var/lib/ntscvm")
+sv.mkdir(parents=True, exist_ok=True)
+atomic_write(sv / "agent-rev", d["rev"] + "\n")
+fsync_dir(sv)
+p.unlink(missing_ok=True)
+PY
+sudo sync && sudo systemctl daemon-reload && (sudo systemd-run --unit=ntscvm-agent-sync-reload --no-block sh -c 'sleep 0.3; systemctl restart ntscvm-agent.service' >/dev/null 2>&1 || sudo nohup sh -c 'sleep 0.3; systemctl restart ntscvm-agent.service' >/dev/null 2>&1 &)"#
+        );
         let Ok(apply_res) = agent
             .exec(&ExecRequest {
-                command: apply_cmd.into(),
+                command: apply_cmd,
                 cwd: None,
                 timeout_sec: Some(15),
             })
@@ -1993,25 +3514,41 @@ impl VmManager {
         rt.ssh_port = None;
         rt.novnc_port = None;
         rt.rdp_port = None;
+        rt.agent_channel_port = None;
+        rt.boot_ms = None;
         rt.error_message = Some(msg);
         let _ = self.persist_runtime_state(paths, rt);
     }
 
-    async fn get_ready_qmp(&self, rt: &RuntimeState) -> CoreResult<()> {
-        let mut session = self.session.lock().await;
-        if let Some(ref qmp) = session.qmp {
+    async fn get_ready_qmp(&self, rt: &RuntimeState) -> CoreResult<Arc<QmpClient>> {
+        let inst_id = if rt.instance_id.is_empty() {
+            "default"
+        } else {
+            rt.instance_id.as_str()
+        };
+        let existing = {
+            let sessions = self.sessions.lock().await;
+            sessions.get(inst_id).and_then(|s| s.qmp.clone())
+        };
+        if let Some(qmp) = existing {
             if qmp.state().await == QmpSessionState::Ready {
-                return Ok(());
+                return Ok(qmp);
             }
-            session.qmp = None;
+            let mut sessions = self.sessions.lock().await;
+            if let Some(session) = sessions.get_mut(inst_id)
+                && session.qmp.as_ref().is_some_and(|c| Arc::ptr_eq(c, &qmp))
+            {
+                session.qmp = None;
+            }
         }
         let qmp_port = rt
             .qmp_port
             .ok_or_else(|| CoreError::QmpError("no active QMP port found for running VM".into()))?;
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), qmp_port);
-        let qmp = QmpClient::connect(addr, DEFAULT_QMP_COMMAND_TIMEOUT).await?;
-        session.qmp = Some(qmp);
-        Ok(())
+        let qmp = Arc::new(QmpClient::connect(addr, DEFAULT_QMP_COMMAND_TIMEOUT).await?);
+        let mut sessions = self.sessions.lock().await;
+        sessions.entry(inst_id.to_string()).or_default().qmp = Some(Arc::clone(&qmp));
+        Ok(qmp)
     }
 
     async fn apply_qmp_hostfwd_add(
@@ -2019,13 +3556,13 @@ impl VmManager {
         rt: &RuntimeState,
         rule: &PortForwardRule,
     ) -> CoreResult<()> {
-        self.get_ready_qmp(rt).await?;
-        let session = self.session.lock().await;
-        let qmp = session
-            .qmp
-            .as_ref()
-            .ok_or_else(|| CoreError::QmpError("QMP client unavailable".into()))?;
-        qmp.hostfwd_add(rule).await
+        let qmp = self.get_ready_qmp(rt).await?;
+        let guest_ip = rt
+            .guest_ip
+            .as_deref()
+            .filter(|ip| !ip.trim().is_empty() && *ip != SLIRP_GUEST_IP)
+            .unwrap_or("");
+        qmp.hostfwd_add_for_guest(rule, guest_ip).await
     }
 
     async fn apply_qmp_hostfwd_remove(
@@ -2033,36 +3570,22 @@ impl VmManager {
         rt: &RuntimeState,
         rule: &PortForwardRule,
     ) -> CoreResult<()> {
-        self.get_ready_qmp(rt).await?;
-        let session = self.session.lock().await;
-        let qmp = session
-            .qmp
-            .as_ref()
-            .ok_or_else(|| CoreError::QmpError("QMP client unavailable".into()))?;
+        let qmp = self.get_ready_qmp(rt).await?;
         qmp.hostfwd_remove(rule).await
     }
-}
-
-#[async_trait]
-impl VmLifecycle for VmManager {
-    async fn status(&self) -> CoreResult<RuntimeState> {
-        let cfg = self.load_config()?;
-        let paths = self.effective_paths_for(&cfg);
-        self.status_with(&cfg, &paths).await
-    }
-
-    async fn start(&self) -> CoreResult<RuntimeState> {
-        self.start_internal(true).await
-    }
-
-    async fn stop(&self) -> CoreResult<RuntimeState> {
-        let _life_guard = self.lifecycle_lock.lock().await;
+    /// Gracefully stop a specific VM instance without affecting other running VMs.
+    pub async fn stop_instance(&self, instance_id: &str) -> CoreResult<RuntimeState> {
+        let _storage_guard = self.storage_lock.read().await;
+        let inst_mutex = self.instance_lock(instance_id);
+        let _vm_guard = inst_mutex.lock().await;
         let _inst_guard = self.acquire_transient_lock()?;
 
-        let paths = self.effective_paths()?;
-        let mut rt = self.read_runtime_state()?;
+        let cfg = self.load_config()?;
+        let paths = self.effective_paths_for(&cfg);
+        let mut rt = self.read_runtime_state_for(&cfg, &paths, instance_id)?;
 
         if rt.state == VmState::Stopped || rt.state == VmState::Uninitialized {
+            self.lan_hub.leave_all_for(instance_id).await;
             return Ok(rt);
         }
 
@@ -2070,13 +3593,18 @@ impl VmLifecycle for VmManager {
         rt.state = VmState::Stopping;
         self.persist_runtime_state(&paths, &rt)?;
 
-        // Extract child/job/qmp out of `self.session` before long shutdown waits so UI status() polls never stall.
+        // Extract child/job/qmp out of `self.sessions` before long shutdown waits so UI polls never stall.
         let (mut qmp_opt, child_opt, job_opt) = {
-            let mut session = self.session.lock().await;
-            session.last_net_sample = None;
-            session.cached_agent = None;
-            (session.qmp.take(), session.child.take(), session.job.take())
+            let mut sessions = self.sessions.lock().await;
+            if let Some(mut session) = sessions.remove(instance_id) {
+                abort_background_tasks(&mut session);
+                (session.qmp.take(), session.child.take(), session.job.take())
+            } else {
+                (None, None, None)
+            }
         };
+        self.set_instance_channel(instance_id, None);
+        self.lan_hub.leave_all_for(instance_id).await;
 
         if let Some(ref qmp) = qmp_opt
             && qmp.state().await != QmpSessionState::Ready
@@ -2088,7 +3616,7 @@ impl VmLifecycle for VmManager {
         {
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), qmp_port);
             if let Ok(client) = QmpClient::connect(addr, DEFAULT_QMP_COMMAND_TIMEOUT).await {
-                qmp_opt = Some(client);
+                qmp_opt = Some(Arc::new(client));
             }
         }
 
@@ -2096,7 +3624,7 @@ impl VmLifecycle for VmManager {
             let _ = qmp.system_powerdown().await;
         }
 
-        // 2. Wait up to 25 seconds for QEMU process exit
+        // Wait up to 15 seconds for QEMU process exit
         if let Some(mut child) = child_opt {
             let exited = tokio::time::timeout(GRACEFUL_SHUTDOWN_TIMEOUT, child.wait()).await;
             if exited.is_err() {
@@ -2139,15 +3667,8 @@ impl VmLifecycle for VmManager {
             }
         }
 
-        // Clean up ephemeral secrets and runtime ports
-        let id = if rt.instance_id.is_empty() {
-            "default"
-        } else {
-            rt.instance_id.as_str()
-        }
-        .to_string();
-        let _ = fs::remove_file(paths.instance_fw_cfg_file(&id));
-        let _ = fs::remove_file(paths.instance_qemu_pid_file(&id));
+        let _ = fs::remove_file(paths.instance_fw_cfg_file(instance_id));
+        let _ = fs::remove_file(paths.instance_qemu_pid_file(instance_id));
         rt.state = VmState::Stopped;
         rt.qemu_pid = None;
         rt.agent_token = None;
@@ -2156,6 +3677,8 @@ impl VmLifecycle for VmManager {
         rt.ssh_port = None;
         rt.novnc_port = None;
         rt.rdp_port = None;
+        rt.agent_channel_port = None;
+        rt.boot_ms = None;
         rt.error_message = None;
         self.persist_runtime_state(&paths, &rt)?;
 
@@ -2164,10 +3687,49 @@ impl VmLifecycle for VmManager {
             "info",
             "vm",
             "VM stopped cleanly",
-            serde_json::Value::Null,
+            serde_json::json!({ "instance_id": instance_id }),
         );
 
         Ok(rt)
+    }
+
+    /// Gracefully stop all currently running VM instances (used on app exit and `vm stop --all`).
+    pub async fn stop_all(&self) {
+        let mut ids: Vec<String> = {
+            let sessions = self.sessions.lock().await;
+            sessions.keys().cloned().collect()
+        };
+        if let Ok(cfg) = self.load_config() {
+            let paths = self.effective_paths_for(&cfg);
+            let (states, _) = self.all_instance_states(&cfg, &paths).await;
+            for (id, st) in states {
+                if st.is_active() && !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        for id in ids {
+            let _ = self.stop_instance(&id).await;
+        }
+    }
+}
+
+#[async_trait]
+impl VmLifecycle for VmManager {
+    async fn status(&self) -> CoreResult<RuntimeState> {
+        let cfg = self.load_config()?;
+        let paths = self.effective_paths_for(&cfg);
+        self.status_with(&cfg, &paths).await
+    }
+
+    async fn start(&self) -> CoreResult<RuntimeState> {
+        let active_id = self.active_instance_id_or_default();
+        self.start_internal_for(&active_id, true).await
+    }
+
+    async fn stop(&self) -> CoreResult<RuntimeState> {
+        let active_id = self.active_instance_id_or_default();
+        self.stop_instance(&active_id).await
     }
 
     async fn restart(&self) -> CoreResult<RuntimeState> {
@@ -2184,7 +3746,14 @@ impl VmLifecycle for VmManager {
             }
         }
 
-        let _life_guard = self.lifecycle_lock.lock().await;
+        let (_storage_write, _storage_read) = if mode == ResetMode::Factory {
+            (Some(self.storage_lock.write().await), None)
+        } else {
+            (None, Some(self.storage_lock.read().await))
+        };
+        let active_id_for_lock = self.active_instance_id_or_default();
+        let inst_mutex = self.instance_lock(&active_id_for_lock);
+        let _vm_guard = inst_mutex.lock().await;
         let _inst_guard = self.acquire_transient_lock()?;
 
         let cfg = self.load_config()?;
@@ -2277,7 +3846,7 @@ impl VmLifecycle for VmManager {
             let new_vcpus = cfg.vcpus.max(ImageTier::Desktop.default_vcpus());
             let new_mem = cfg.memory_mb.max(ImageTier::Desktop.default_memory_mb());
             let inst_id_owned = inst.id.clone();
-            mutate_config(&self.base_paths, |cfg_mut| {
+            self.mutate_config(|cfg_mut| {
                 cfg_mut.tier = ImageTier::Desktop;
                 cfg_mut.vcpus = new_vcpus;
                 cfg_mut.memory_mb = new_mem;
@@ -2294,7 +3863,18 @@ impl VmLifecycle for VmManager {
             rt.tier = ImageTier::Desktop;
         }
 
+        {
+            let mut sessions = self.sessions.lock().await;
+            if let Some(mut session) = sessions.remove(&inst.id) {
+                abort_background_tasks(&mut session);
+            }
+        }
+        self.set_instance_channel(&inst.id, None);
+        self.lan_hub.leave_all_for(&inst.id).await;
+        clear_boot_cache(&paths, &inst.id);
         rt.state = VmState::Stopped;
+        rt.boot_mode = None;
+        rt.boot_ms = None;
         rt.error_message = None;
         self.persist_runtime_state(&paths, &rt)?;
 
@@ -2542,11 +4122,14 @@ mod tests {
                     distro: DistroId::Debian13,
                     tier: ImageTier::Base,
                     toolkits: vec![ToolkitId::NetCore],
+                    custom_packages: vec![],
                     vcpus: 2,
                     memory_mb: 1536,
                     provisioned: true,
                     legacy_prebuilt: false,
                     created_at: String::new(),
+                    guest_username: "ntsc".into(),
+                    network: VmNetworkConfig::default(),
                 },
                 VmInstance {
                     id: "inst-b".into(),
@@ -2554,11 +4137,17 @@ mod tests {
                     distro: DistroId::Ubuntu2404,
                     tier: ImageTier::Desktop,
                     toolkits: vec![ToolkitId::NetCore, ToolkitId::Desktop],
+                    custom_packages: vec![],
                     vcpus: 4,
                     memory_mb: 3072,
                     provisioned: true,
                     legacy_prebuilt: false,
                     created_at: String::new(),
+                    guest_username: "ntsc".into(),
+                    network: VmNetworkConfig {
+                        guest_ip: "10.0.2.16".into(),
+                        ..VmNetworkConfig::default()
+                    },
                 },
             ],
             ..Default::default()
@@ -2576,6 +4165,172 @@ mod tests {
         let after_del = mgr.delete_instance("inst-b").await.unwrap();
         assert_eq!(after_del.active_instance_id, "inst-a");
         assert!(!paths.instance_vm_dir("inst-b").exists());
+    }
+
+    #[tokio::test]
+    async fn update_instance_network_rejects_ip_collision_and_persists_valid_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        paths.ensure_dirs().unwrap();
+        let cfg = VmConfig {
+            active_instance_id: "vm1".into(),
+            setup_completed: true,
+            instances: vec![
+                VmInstance {
+                    id: "vm1".into(),
+                    name: "Primary".into(),
+                    distro: DistroId::Debian13,
+                    tier: ImageTier::Base,
+                    toolkits: vec![],
+                    custom_packages: vec![],
+                    vcpus: 2,
+                    memory_mb: 1536,
+                    provisioned: true,
+                    legacy_prebuilt: false,
+                    created_at: String::new(),
+                    guest_username: "ntsc".into(),
+                    network: VmNetworkConfig::default(),
+                },
+                VmInstance {
+                    id: "vm2".into(),
+                    name: "Target".into(),
+                    distro: DistroId::Kali,
+                    tier: ImageTier::Base,
+                    toolkits: vec![],
+                    custom_packages: vec![],
+                    vcpus: 2,
+                    memory_mb: 1536,
+                    provisioned: true,
+                    legacy_prebuilt: false,
+                    created_at: String::new(),
+                    guest_username: "ntsc".into(),
+                    network: VmNetworkConfig {
+                        guest_ip: "10.0.2.16".into(),
+                        ..VmNetworkConfig::default()
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        save_config(&paths, &cfg).unwrap();
+        let mgr = VmManager::new(paths);
+
+        // Collision rejected with error naming conflicting VM
+        let err = mgr
+            .update_instance_network(
+                "vm2",
+                VmNetworkConfig {
+                    mode: NetworkMode::Nat,
+                    subnet_cidr: "10.0.2.0/24".into(),
+                    guest_ip: "10.0.2.15".into(),
+                    ..VmNetworkConfig::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Primary"), "unexpected error: {err}");
+
+        // Valid Sandbox + CustomLan persisted cleanly
+        let saved = mgr
+            .update_instance_network(
+                "vm2",
+                VmNetworkConfig {
+                    mode: NetworkMode::CustomLan,
+                    subnet_cidr: "10.20.0.0/24".into(),
+                    guest_ip: "10.20.0.25".into(),
+                    lan_segment: "ctf-ring".into(),
+                    allow_internet: true,
+                    mac_address: String::new(),
+                },
+            )
+            .await
+            .unwrap();
+        let vm2 = saved.instances.iter().find(|i| i.id == "vm2").unwrap();
+        assert_eq!(vm2.network.mode, NetworkMode::CustomLan);
+        assert_eq!(vm2.network.guest_ip, "10.20.0.25");
+        assert_eq!(vm2.network.lan_segment, "ctf-ring");
+        assert!(vm2.network.allow_internet);
+
+        // Suggesting inside 10.20.0.0/24 skips .25 if occupied
+        assert_eq!(
+            mgr.suggest_guest_ip("10.20.0.0/24", None).unwrap(),
+            "10.20.0.10"
+        );
+        assert_eq!(
+            mgr.suggest_guest_ip("10.0.2.0/24", None).unwrap(),
+            "10.0.2.16"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_instance_network_refreshes_stopped_runtime_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        paths.ensure_dirs().unwrap();
+        let cfg = VmConfig {
+            active_instance_id: "vm1".into(),
+            instances: vec![VmInstance {
+                id: "vm1".into(),
+                name: "Primary".into(),
+                distro: DistroId::Debian13,
+                tier: ImageTier::Base,
+                toolkits: vec![ToolkitId::NetCore],
+                vcpus: 2,
+                memory_mb: 1536,
+                provisioned: true,
+                legacy_prebuilt: false,
+                created_at: Utc::now().to_rfc3339(),
+                guest_username: String::new(),
+                custom_packages: Vec::new(),
+                network: VmNetworkConfig {
+                    mode: NetworkMode::Sandbox,
+                    subnet_cidr: "10.0.2.0/24".into(),
+                    guest_ip: "10.0.2.25".into(),
+                    ..VmNetworkConfig::default()
+                },
+            }],
+            ..Default::default()
+        };
+        save_config(&paths, &cfg).unwrap();
+        let stale_rt = RuntimeState {
+            state: VmState::Stopped,
+            instance_id: "vm1".into(),
+            distro: DistroId::Debian13,
+            tier: ImageTier::Base,
+            accel: cfg.accel,
+            network_mode: Some(NetworkMode::Sandbox),
+            guest_ip: Some("10.0.2.25".into()),
+            lan_ip: None,
+            ..Default::default()
+        };
+        atomic_write_json(&paths.instance_runtime_state_file("vm1"), &stale_rt).unwrap();
+
+        let mgr = VmManager::new(paths.clone());
+        let saved = mgr
+            .update_instance_network(
+                "vm1",
+                VmNetworkConfig {
+                    mode: NetworkMode::Nat,
+                    subnet_cidr: "10.0.2.0/24".into(),
+                    guest_ip: "10.0.2.15".into(),
+                    ..VmNetworkConfig::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let rt = mgr.read_runtime_state_for(&saved, &paths, "vm1").unwrap();
+        assert_eq!(rt.network_mode, Some(NetworkMode::Nat));
+        assert_eq!(rt.guest_ip.as_deref(), Some("10.0.2.15"));
+        assert_eq!(rt.lan_ip, None);
+
+        let disk_rt: RuntimeState = serde_json::from_str(
+            &fs::read_to_string(paths.instance_runtime_state_file("vm1")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk_rt.network_mode, Some(NetworkMode::Nat));
+        assert_eq!(disk_rt.guest_ip.as_deref(), Some("10.0.2.15"));
     }
 
     #[test]
@@ -2721,5 +4476,392 @@ mod tests {
             extract_live_provision_activity(&dpkg_lines).as_deref(),
             Some("Configuring wireshark")
         );
+    }
+
+    #[test]
+    fn sanitize_kernel_cmdline_strips_boot_image_and_deduplicates_console() {
+        let deb = "BOOT_IMAGE=/boot/vmlinuz-6.12.122+deb13-cloud-amd64 root=PARTUUID=fa6159d0-1def-4585-9286-ac4187b0fdcd ro console=tty0 console=ttyS0,115200n8 quiet";
+        assert_eq!(
+            sanitize_kernel_cmdline(deb),
+            "root=PARTUUID=fa6159d0-1def-4585-9286-ac4187b0fdcd ro console=tty0 quiet console=ttyS0,115200"
+        );
+
+        let fedora =
+            "BOOT_IMAGE=(hd0,gpt3)/vmlinuz-6.14 root=UUID=abcd rootflags=subvol=root ro rhgb quiet";
+        assert_eq!(
+            sanitize_kernel_cmdline(fedora),
+            "root=UUID=abcd rootflags=subvol=root ro rhgb quiet console=ttyS0,115200"
+        );
+
+        let lvm = "root=/dev/mapper/vg0-root ro console=ttyS0 console=ttyS0,115200";
+        assert_eq!(
+            sanitize_kernel_cmdline(lvm),
+            "root=/dev/mapper/vg0-root ro console=ttyS0,115200"
+        );
+    }
+
+    #[test]
+    fn boot_metadata_validation_and_kernel_upgrade_invalidation() {
+        let sha_k = "a".repeat(64);
+        let sha_i = "b".repeat(64);
+        let valid_json = serde_json::json!({
+            "schema": 1,
+            "kernel_release": "6.12.122+deb13-cloud-amd64",
+            "cmdline": "root=PARTUUID=abc ro console=ttyS0,115200",
+            "vmlinuz_sha256": sha_k,
+            "initrd_sha256": sha_i,
+        })
+        .to_string();
+
+        let meta = parse_and_validate_boot_metadata(&valid_json).expect("valid boot.json");
+        assert_eq!(meta.schema, 1);
+
+        // Wrong schema or corrupt sha256 or empty fields rejected
+        let bad_schema = valid_json.replace("\"schema\":1", "\"schema\":2");
+        assert!(parse_and_validate_boot_metadata(&bad_schema).is_none());
+        let bad_sha = valid_json.replace(&sha_k, "deadbeef");
+        assert!(parse_and_validate_boot_metadata(&bad_sha).is_none());
+        assert!(parse_and_validate_boot_metadata("{not json").is_none());
+
+        // Missing cache -> Extract
+        assert_eq!(
+            decide_kernel_cache_action(
+                None,
+                "6.12.122+deb13-cloud-amd64",
+                Some("6.12.122+deb13-cloud-amd64"),
+                Some(&sha_k),
+                Some(&sha_i),
+            ),
+            KernelCacheAction::Extract
+        );
+
+        // Matching cache -> Keep
+        assert_eq!(
+            decide_kernel_cache_action(
+                Some(&meta),
+                "6.12.122+deb13-cloud-amd64",
+                Some("6.12.122+deb13-cloud-amd64"),
+                Some(&sha_k),
+                Some(&sha_i),
+            ),
+            KernelCacheAction::Keep
+        );
+
+        // Changed initrd sha256 -> Extract
+        let new_i = "c".repeat(64);
+        assert_eq!(
+            decide_kernel_cache_action(
+                Some(&meta),
+                "6.12.122+deb13-cloud-amd64",
+                Some("6.12.122+deb13-cloud-amd64"),
+                Some(&sha_k),
+                Some(&new_i),
+            ),
+            KernelCacheAction::Extract
+        );
+
+        // Running kernel differs from cached release -> Extract
+        assert_eq!(
+            decide_kernel_cache_action(
+                Some(&meta),
+                "6.12.130+deb13-cloud-amd64",
+                Some("6.12.130+deb13-cloud-amd64"),
+                Some(&sha_k),
+                Some(&sha_i),
+            ),
+            KernelCacheAction::Extract
+        );
+
+        // Newer kernel installed in /boot than running kernel -> InvalidateForUpgrade
+        assert_eq!(
+            decide_kernel_cache_action(
+                Some(&meta),
+                "6.12.122+deb13-cloud-amd64",
+                Some("6.12.130+deb13-cloud-amd64"),
+                Some(&sha_k),
+                Some(&sha_i),
+            ),
+            KernelCacheAction::InvalidateForUpgrade
+        );
+
+        // Corrupted file on disk renames boot.json -> boot.json.bad and returns None
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        fs::create_dir_all(paths.instance_boot_dir("default")).unwrap();
+        fs::write(paths.instance_boot_kernel("default"), b"kernel-bytes").unwrap();
+        fs::write(paths.instance_boot_initrd("default"), b"initrd-bytes").unwrap();
+        let good_meta = BootMetadata {
+            schema: 1,
+            kernel_release: "6.12.122".into(),
+            cmdline: "root=PARTUUID=abc ro console=ttyS0,115200".into(),
+            vmlinuz_sha256: sha256_bytes_hex(b"kernel-bytes"),
+            initrd_sha256: sha256_bytes_hex(b"initrd-bytes"),
+        };
+        atomic_write_json(&paths.instance_boot_metadata("default"), &good_meta).unwrap();
+        assert!(load_valid_direct_boot(&paths, "default").is_some());
+
+        // Corrupt vmlinuz bytes -> load_valid_direct_boot rejects & renames boot.json.bad
+        fs::write(paths.instance_boot_kernel("default"), b"corrupted").unwrap();
+        assert!(load_valid_direct_boot(&paths, "default").is_none());
+        assert!(!paths.instance_boot_metadata("default").exists());
+        assert!(paths.instance_boot_metadata_bad("default").is_file());
+    }
+
+    #[test]
+    fn direct_boot_fallback_decision_matrix() {
+        assert_eq!(
+            decide_boot_fallback(BootMode::Direct, true),
+            Some(BootMode::Firmware)
+        );
+        assert_eq!(decide_boot_fallback(BootMode::Direct, false), None);
+        assert_eq!(decide_boot_fallback(BootMode::Firmware, true), None);
+        assert_eq!(decide_boot_fallback(BootMode::Firmware, false), None);
+    }
+
+    #[test]
+    fn balloon_clamp_math_and_memory_correction() {
+        // Floor at 512 MB when guest usage is tiny
+        assert_eq!(compute_idle_balloon_target_mb(3072, 120), 512);
+        // Normal headroom: used + 256
+        assert_eq!(compute_idle_balloon_target_mb(3072, 600), 856);
+        // Never exceed configured memory
+        assert_eq!(compute_idle_balloon_target_mb(1536, 1400), 1536);
+        assert_eq!(compute_idle_balloon_target_mb(512, 500), 512);
+
+        // Reclaimed calculation saturates at 0
+        assert_eq!(compute_reclaimed_mb(3072, 1024), 2048);
+        assert_eq!(compute_reclaimed_mb(1536, 1536), 0);
+        assert_eq!(compute_reclaimed_mb(1536, 2048), 0);
+
+        let mut health = HealthSnapshot {
+            ready: true,
+            cpu_percent: 1.0,
+            ram_used_mb: 2500,
+            ram_total_mb: 2914,
+            disk_used_gb: 2.0,
+            disk_total_gb: 32.0,
+            uptime_secs: 60,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            rx_bps: 0,
+            tx_bps: 0,
+            desktop_mode: crate::arch::DesktopMode::None,
+            desktop_running: false,
+            capture_active: false,
+            capture_file: None,
+            primary_interface: "eth0".into(),
+            distro: Some("debian13".into()),
+            shell: None,
+            listening_ports: vec![],
+        };
+        apply_balloon_memory_correction(
+            &mut health,
+            Some(BalloonState {
+                configured_mb: 3072,
+                actual_mb: 1024,
+                reclaimed_mb: 2048,
+            }),
+        );
+        assert_eq!(health.ram_used_mb, 452);
+
+        // Saturates cleanly if reclaimed > reported used
+        apply_balloon_memory_correction(
+            &mut health,
+            Some(BalloonState {
+                configured_mb: 3072,
+                actual_mb: 512,
+                reclaimed_mb: 2560,
+            }),
+        );
+        assert_eq!(health.ram_used_mb, 0);
+    }
+
+    #[tokio::test]
+    async fn subscribe_receives_runtime_event_and_channel_health_cache_short_circuits() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        paths.ensure_dirs().unwrap();
+        let mgr = VmManager::new(paths.clone());
+        let mut rx = mgr.subscribe();
+
+        let rt = RuntimeState {
+            state: VmState::Running,
+            instance_id: "default".into(),
+            agent_port: Some(1),
+            agent_token: Some("tok".into()),
+            ..Default::default()
+        };
+        mgr.persist_runtime_state(&paths, &rt).unwrap();
+        assert_eq!(rx.recv().await.unwrap(), VmEventKind::Runtime);
+
+        // Populate fresh channel health + balloon cache -> guest_health_for_runtime avoids HTTP
+        let snap = HealthSnapshot {
+            ready: true,
+            cpu_percent: 3.5,
+            ram_used_mb: 1800,
+            ram_total_mb: 3072,
+            disk_used_gb: 3.0,
+            disk_total_gb: 32.0,
+            uptime_secs: 10,
+            rx_bytes: 100,
+            tx_bytes: 200,
+            rx_bps: 10,
+            tx_bps: 20,
+            desktop_mode: crate::arch::DesktopMode::None,
+            desktop_running: false,
+            capture_active: false,
+            capture_file: None,
+            primary_interface: "eth0".into(),
+            distro: Some("debian13".into()),
+            shell: None,
+            listening_ports: vec![],
+        };
+        {
+            let mut sessions = mgr.sessions.lock().await;
+            let session = sessions.entry("default".to_string()).or_default();
+            session.channel_health = Some((Instant::now(), snap));
+            session.balloon_cache = Some((
+                Instant::now(),
+                BalloonState {
+                    configured_mb: 3072,
+                    actual_mb: 2048,
+                    reclaimed_mb: 1024,
+                },
+            ));
+        }
+
+        let got = mgr.guest_health_for_runtime(&rt).await.unwrap();
+        assert_eq!(got.ram_used_mb, 776);
+        assert_eq!(got.cpu_percent, 3.5);
+    }
+
+    #[tokio::test]
+    async fn balloon_cache_expires_after_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        let mgr = VmManager::new(paths);
+
+        let b = BalloonState {
+            configured_mb: 3072,
+            actual_mb: 1024,
+            reclaimed_mb: 2048,
+        };
+        {
+            let mut sessions = mgr.sessions.lock().await;
+            sessions
+                .entry("default".to_string())
+                .or_default()
+                .balloon_cache = Some((Instant::now(), b));
+        }
+        assert_eq!(mgr.cached_balloon_state_for("default").await, Some(b));
+
+        {
+            let mut sessions = mgr.sessions.lock().await;
+            sessions
+                .entry("default".to_string())
+                .or_default()
+                .balloon_cache = Some((
+                Instant::now() - BALLOON_CACHE_MAX_AGE - Duration::from_millis(50),
+                b,
+            ));
+        }
+        assert_eq!(mgr.cached_balloon_state_for("default").await, None);
+    }
+
+    #[tokio::test]
+    async fn subscribe_reports_lagged_on_slow_receiver() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        let mgr = VmManager::new(paths);
+        let mut rx = mgr.subscribe();
+
+        for _ in 0..(EVENT_CHANNEL_CAPACITY + 10) {
+            mgr.emit_event(VmEventKind::Health);
+        }
+
+        assert!(matches!(
+            rx.recv().await,
+            Err(broadcast::error::RecvError::Lagged(10))
+        ));
+    }
+
+    #[tokio::test]
+    async fn push_active_is_false_without_authenticated_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        let mgr = VmManager::new(paths);
+        assert!(!mgr.push_active());
+
+        // Bind a bare listener that accepts TCP without sending any guest frame.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ch, _rx) = AgentChannel::spawn(port, "tok".into());
+        mgr.set_instance_channel("default", Some(Arc::new(ch)));
+        let (_sock, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Must remain false until a valid authenticated guest frame arrives.
+        assert!(!mgr.push_active());
+    }
+
+    #[tokio::test]
+    async fn stop_and_switch_do_not_block_behind_provisioning() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        let mgr = VmManager::new(paths.clone());
+
+        mgr.mutate_config(|c| {
+            c.setup_completed = true;
+            c.active_instance_id = "vm1".to_string();
+            c.instances = vec![
+                VmInstance {
+                    id: "vm1".to_string(),
+                    name: "VM 1".to_string(),
+                    distro: DistroId::Debian13,
+                    tier: ImageTier::Base,
+                    toolkits: vec![ToolkitId::NetCore],
+                    custom_packages: vec![],
+                    vcpus: 2,
+                    memory_mb: 2048,
+                    provisioned: true,
+                    legacy_prebuilt: false,
+                    created_at: Utc::now().to_rfc3339(),
+                    guest_username: "ntsc".to_string(),
+                    network: VmNetworkConfig::default(),
+                },
+                VmInstance {
+                    id: "vm2".to_string(),
+                    name: "VM 2".to_string(),
+                    distro: DistroId::Kali,
+                    tier: ImageTier::Base,
+                    toolkits: vec![ToolkitId::NetCore],
+                    custom_packages: vec![],
+                    vcpus: 2,
+                    memory_mb: 2048,
+                    provisioned: true,
+                    legacy_prebuilt: false,
+                    created_at: Utc::now().to_rfc3339(),
+                    guest_username: "ntsc".to_string(),
+                    network: VmNetworkConfig::default(),
+                },
+            ];
+            Ok(())
+        })
+        .unwrap();
+
+        // Simulate an in-flight provisioning job holding both provision_lock and transient lock.
+        let _storage_read = mgr.storage_lock.read().await;
+        let _prov_guard = mgr.provision_lock.lock().await;
+        let _transient_guard = mgr.acquire_transient_lock().unwrap();
+
+        let stop_res = tokio::time::timeout(Duration::from_secs(2), mgr.stop_instance("vm1"))
+            .await
+            .expect("stop_instance must not block behind provisioning");
+        assert!(stop_res.is_ok());
+
+        let switch_res = tokio::time::timeout(Duration::from_secs(2), mgr.switch_instance("vm2"))
+            .await
+            .expect("switch_instance must not block behind provisioning");
+        let saved = switch_res.expect("switch_instance should succeed");
+        assert_eq!(saved.active_instance_id, "vm2");
     }
 }

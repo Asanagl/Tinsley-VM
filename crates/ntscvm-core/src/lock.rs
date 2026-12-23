@@ -127,7 +127,7 @@ fn acquire_windows_mutex(name: &str) -> CoreResult<windows_sys::Win32::Foundatio
             CloseHandle(handle);
         }
         return Err(CoreError::InstanceLocked(format!(
-            "mutex `{name}` is already held by another NtscVM-Cage instance"
+            "mutex `{name}` is already held by another Tinsley-VM instance"
         )));
     }
 

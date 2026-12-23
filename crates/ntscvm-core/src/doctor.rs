@@ -462,7 +462,7 @@ fn check_qemu_runtime(paths: &AppPaths) -> DoctorCheck {
                 status: CheckStatus::Fail,
                 message: detail,
                 remediation: Some(
-                    "请将 NtscVM-Cage 安装目录加入安全软件白名单，或检查 Windows 智能应用控制设置"
+                    "请将 Tinsley-VM 安装目录加入安全软件白名单，或检查 Windows 智能应用控制设置"
                         .into(),
                 ),
                 blocking: true,

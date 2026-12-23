@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, Copy, ExternalLink, Plus, Power, Trash2 } from 'lucide-react';
+import { Check, Copy, ExternalLink, Loader2, Plus, Power, Trash2 } from 'lucide-react';
 import type { AppSnapshot, PortForwardRule, Protocol } from '../lib/types';
 import { isValidPort } from '../lib/encoding';
 import { ipc, makePresetRule } from '../lib/ipc';
 import { useSafeTimeout } from '../hooks/useSafeTimeout';
+import { useToast } from '../hooks/useToast';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface PortsPageProps {
@@ -14,6 +15,7 @@ interface PortsPageProps {
 
 export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRefresh }) => {
   const { t } = useTranslation();
+  const toast = useToast();
   const { config, runtime, health } = snapshot;
   const running = runtime.state === 'Running';
   const { schedule } = useSafeTimeout();
@@ -25,20 +27,27 @@ export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRef
   const [bindAddr, setBindAddr] = useState<'127.0.0.1' | '0.0.0.0'>('127.0.0.1');
 
   const [pendingLanRule, setPendingLanRule] = useState<Omit<PortForwardRule, 'id'> | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const busy = busyKey !== null;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const submitRule = async (rule: Omit<PortForwardRule, 'id'>, confirmLan: boolean) => {
-    setBusy(true);
+    setBusyKey('add');
     setErrorMsg(null);
     try {
-      await ipc.addPortForward(rule, confirmLan);
+      await toast.track(
+        t('toast.portAdding'),
+        () => ipc.addPortForward(rule, confirmLan),
+        {
+          success: t('toast.portAdded', { host: rule.host_port, guest: rule.guest_port }),
+        }
+      );
       await onRefresh();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
@@ -47,7 +56,9 @@ export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRef
     const hp = Number(hostPort);
     const gp = Number(guestPort);
     if (!isValidPort(hp) || !isValidPort(gp)) {
-      setErrorMsg(t('ports.invalidPort'));
+      const msg = t('ports.invalidPort');
+      setErrorMsg(msg);
+      toast.error(msg);
       return;
     }
     const rule: Omit<PortForwardRule, 'id'> = {
@@ -76,35 +87,52 @@ export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRef
   };
 
   const handleToggle = async (rule: PortForwardRule) => {
-    setBusy(true);
+    const enabling = !rule.enabled;
+    setBusyKey(`toggle-${rule.id}`);
     setErrorMsg(null);
     try {
-      await ipc.togglePortForward(rule.id, !rule.enabled);
+      await toast.track(
+        enabling ? t('toast.portEnabling') : t('toast.portDisabling'),
+        () => ipc.togglePortForward(rule.id, enabling),
+        {
+          success: enabling
+            ? t('toast.portEnabled', { host: rule.host_port, guest: rule.guest_port })
+            : t('toast.portDisabled', { host: rule.host_port, guest: rule.guest_port }),
+        }
+      );
       await onRefresh();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
   const handleDelete = async (id: string) => {
-    setBusy(true);
+    setBusyKey(`delete-${id}`);
     setErrorMsg(null);
     try {
-      await ipc.removePortForward(id);
+      await toast.track(
+        t('toast.portRemoving'),
+        () => ipc.removePortForward(id),
+        {
+          success: t('toast.portRemoved'),
+        }
+      );
       await onRefresh();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      setBusyKey(null);
     }
   };
 
   const handleCopy = async (rule: PortForwardRule) => {
     const host = rule.bind_addr === '0.0.0.0' || !rule.bind_addr ? '127.0.0.1' : rule.bind_addr;
-    await navigator.clipboard?.writeText(`${host}:${rule.host_port}`).catch(() => {});
+    const addr = `${host}:${rule.host_port}`;
+    await navigator.clipboard?.writeText(addr).catch(() => {});
     setCopiedId(rule.id);
+    toast.success(t('toast.portCopied', { addr }));
     schedule(() => setCopiedId(null), 1400);
   };
 
@@ -114,10 +142,14 @@ export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRef
         ? '127.0.0.1'
         : rule.bind_addr;
     const scheme = rule.guest_port === 443 || rule.host_port === 8443 ? 'https' : 'http';
+    const url = `${scheme}://${host}:${rule.host_port}`;
     try {
-      await ipc.openUrl(`${scheme}://${host}:${rule.host_port}`);
+      await ipc.openUrl(url);
+      toast.info(t('toast.portOpened', { url }));
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      setErrorMsg(msg);
+      toast.error(t('toast.actionFailed', { msg }));
     }
   };
 
@@ -224,7 +256,7 @@ export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRef
               </select>
             </div>
             <button type="submit" className="btn btn-primary" disabled={busy}>
-              <Plus size={14} />
+              {busyKey === 'add' ? <Loader2 size={14} className="spin-icon" /> : <Plus size={14} />}
               <span>{t('ports.addBtn')}</span>
             </button>
           </div>
@@ -274,7 +306,11 @@ export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRef
                           disabled={busy}
                           onClick={() => handleToggle(rule)}
                         >
-                          <Power size={13} />
+                          {busyKey === `toggle-${rule.id}` ? (
+                            <Loader2 size={13} className="spin-icon" />
+                          ) : (
+                            <Power size={13} />
+                          )}
                           <span>{rule.enabled ? t('ports.toggleOff') : t('ports.toggleOn')}</span>
                         </button>
                         <button
@@ -285,7 +321,7 @@ export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRef
                           {copiedId === rule.id ? <Check size={13} /> : <Copy size={13} />}
                           <span>{copiedId === rule.id ? t('wizard.copied') : t('ports.copyAddr')}</span>
                         </button>
-                        {rule.enabled && rule.protocol === 'tcp' && (
+                        {rule.enabled && rule.protocol === 'tcp' && rule.guest_port !== 22 && (
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -302,7 +338,11 @@ export const PortsPage: React.FC<PortsPageProps> = React.memo(({ snapshot, onRef
                           onClick={() => handleDelete(rule.id)}
                           aria-label={t('ports.deleteBtn')}
                         >
-                          <Trash2 size={13} />
+                          {busyKey === `delete-${rule.id}` ? (
+                            <Loader2 size={13} className="spin-icon" />
+                          ) : (
+                            <Trash2 size={13} />
+                          )}
                         </button>
                       </div>
                     </td>

@@ -2,15 +2,33 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 DEFAULT_FW_CFG_PATH = "/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw"
+_VALID_USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+_RESERVED_USERNAMES = frozenset({
+    "root", "daemon", "bin", "sys", "sync", "games", "man", "lp", "mail", "news",
+    "uucp", "proxy", "www-data", "backup", "list", "irc", "nobody",
+    "systemd-network", "systemd-resolve", "sshd", "messagebus", "polkitd", "xrdp",
+})
 logger = logging.getLogger("ntscvm_agent.config")
+
+
+def sanitize_guest_username(raw: Any) -> str:
+    """Validate POSIX guest username from fw_cfg, falling back to legacy 'ntsc'."""
+    if not isinstance(raw, str):
+        return "ntsc"
+    candidate = raw.strip().lower()
+    if _VALID_USERNAME_RE.match(candidate) and candidate not in _RESERVED_USERNAMES:
+        return candidate
+    return "ntsc"
 
 
 def detect_os_release(os_release_path: Path = Path("/etc/os-release")) -> dict[str, str]:
@@ -52,6 +70,8 @@ class RuntimeConfig:
     auto_apt_mirror: bool = True
     vnc_password: str | None = None
     rdp_password: str | None = None
+    guest_username: str = "ntsc"
+    root_password: str | None = None
     distro: str = ""
     listen_host: str = "0.0.0.0"
     listen_port: int = 7700
@@ -73,6 +93,16 @@ class RuntimeConfig:
         default_factory=lambda: Path("/etc/dnf/dnf.conf")
     )
     state_dir: Path = field(default_factory=lambda: Path("/var/lib/ntscvm"))
+    network_mode: str = "nat"
+    primary_subnet_cidr: str = "10.0.2.0/24"
+    primary_ip: str = "10.0.2.15"
+    primary_gateway: str = "10.0.2.2"
+    primary_dns: str = "10.0.2.3"
+    primary_mac: str = ""
+    lan_subnet_cidr: str | None = None
+    lan_ip: str | None = None
+    lan_mac: str | None = None
+    systemd_network_dir: Path = field(default_factory=lambda: Path("/etc/systemd/network"))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RuntimeConfig":
@@ -93,6 +123,46 @@ class RuntimeConfig:
             except (TypeError, ValueError):
                 proxy_port = None
 
+        guest_user = sanitize_guest_username(data.get("guest_username"))
+        net_raw = data.get("network") if isinstance(data.get("network"), dict) else {}
+
+        def _valid_ipv4(val: Any, fallback: str) -> str:
+            if not isinstance(val, str) or not val.strip():
+                return fallback
+            try:
+                return str(ipaddress.IPv4Address(val.strip()))
+            except ValueError:
+                return fallback
+
+        def _valid_cidr(val: Any, fallback: str) -> str:
+            if not isinstance(val, str) or not val.strip():
+                return fallback
+            try:
+                return str(ipaddress.IPv4Network(val.strip(), strict=False))
+            except ValueError:
+                return fallback
+
+        def _opt_ipv4(val: Any) -> str | None:
+            if not isinstance(val, str) or not val.strip():
+                return None
+            try:
+                return str(ipaddress.IPv4Address(val.strip()))
+            except ValueError:
+                return None
+
+        def _opt_cidr(val: Any) -> str | None:
+            if not isinstance(val, str) or not val.strip():
+                return None
+            try:
+                return str(ipaddress.IPv4Network(val.strip(), strict=False))
+            except ValueError:
+                return None
+
+        raw_mode = str(net_raw.get("mode") or "nat").strip().lower()
+        net_mode = raw_mode if raw_mode in ("nat", "sandbox", "custom_lan") else "nat"
+        raw_pmac = str(net_raw.get("primary_mac") or "").strip().lower()
+        raw_lmac = str(net_raw.get("lan_mac") or "").strip().lower()
+        mac_re = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
         return cls(
             agent_token=str(data.get("agent_token") or data.get("token") or ""),
             ssh_public_keys=keys,
@@ -101,9 +171,21 @@ class RuntimeConfig:
             auto_apt_mirror=bool(data.get("auto_apt_mirror", True)),
             vnc_password=(str(data["vnc_password"]) if data.get("vnc_password") else None),
             rdp_password=(str(data["rdp_password"]) if data.get("rdp_password") else None),
+            guest_username=guest_user,
+            root_password=(str(data["root_password"]) if data.get("root_password") else None),
+            home_root=Path("/home") / guest_user,
             distro=str(data.get("distro") or ""),
             listen_host=os.environ.get("NTSCVM_AGENT_HOST", "0.0.0.0"),
             listen_port=int(os.environ.get("NTSCVM_AGENT_PORT", "7700")),
+            network_mode=net_mode,
+            primary_subnet_cidr=_valid_cidr(net_raw.get("primary_subnet_cidr"), "10.0.2.0/24"),
+            primary_ip=_valid_ipv4(net_raw.get("primary_ip"), "10.0.2.15"),
+            primary_gateway=_valid_ipv4(net_raw.get("primary_gateway"), "10.0.2.2"),
+            primary_dns=_valid_ipv4(net_raw.get("primary_dns"), "10.0.2.3"),
+            primary_mac=(raw_pmac if mac_re.match(raw_pmac) else ""),
+            lan_subnet_cidr=_opt_cidr(net_raw.get("lan_subnet_cidr")),
+            lan_ip=_opt_ipv4(net_raw.get("lan_ip")),
+            lan_mac=(raw_lmac if mac_re.match(raw_lmac) else None),
         )
 
 

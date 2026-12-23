@@ -36,12 +36,12 @@
   <Applications>
     <Application
       Id="NtscVMCage"
-      Executable="NtscVM-Cage.exe"
+      Executable="Tinsley-VM.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
         DisplayName="{{DISPLAY_NAME}}"
-        Description="即装即用的 Windows 本地 Linux 计算机网络实验虚拟机 (NtscVM-Cage)"
-        BackgroundColor="#09090B"
+        Description="Tinsley-VM — Windows local multi-distro Linux networking &amp; security lab VM"
+        BackgroundColor="#12141B"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />

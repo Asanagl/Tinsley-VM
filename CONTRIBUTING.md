@@ -1,6 +1,6 @@
-# Contributing to NtscVM-Cage
+# Contributing to Tinsley-VM
 
-感谢你关注并考虑为 **NtscVM-Cage** 贡献代码、文档或问题反馈！在提交 Issue 或 Pull Request 前，请阅读以下协作规范。
+感谢你关注并考虑为 **Tinsley-VM** 贡献代码、文档或问题反馈！在提交 Issue 或 Pull Request 前，请阅读以下协作规范。
 
 ---
 

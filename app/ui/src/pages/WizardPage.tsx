@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -6,37 +6,54 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  Eye,
+  EyeOff,
   FolderOpen,
   HardDrive,
+  Plus,
   RefreshCw,
-  Rocket,
   ShieldCheck,
+  SlidersHorizontal,
   Terminal,
   Upload,
+  X,
   XCircle,
 } from 'lucide-react';
 import type {
   AppSnapshot,
   DistroId,
   DoctorReport,
-  DownloadProgress,
   FailureDiagnosis,
   ImageTier,
   MirrorProbe,
   RemediationAction,
   RemediationActionKind,
   ToolkitId,
+  VmInstance,
 } from '../lib/types';
-import { formatBytes, formatBps, ipc } from '../lib/ipc';
+import {
+  formatBytes,
+  getToolkitPackagesForDistro,
+  ipc,
+  parsePackageInput,
+  POPULAR_EXTRA_PACKAGES,
+  suggestDefaultGuestUsername,
+  suggestDefaultInstanceName,
+  validateGuestUsername,
+} from '../lib/ipc';
 import { isValidPort } from '../lib/encoding';
 import { useSafeTimeout } from '../hooks/useSafeTimeout';
 import { useSyncedDraft } from '../hooks/useSyncedDraft';
+import { useToast } from '../hooks/useToast';
+import type { DeployQueueController, DeployQueueItem } from '../hooks/useDeployQueue';
 import { DiagnosisCard } from '../components/DiagnosisCard';
+import { DeployQueuePanel } from '../components/DeployQueuePanel';
 import { ProvisionLogPanel, type LogLineEntry } from '../components/ProvisionLogPanel';
 import type { PageId } from '../components/Sidebar';
 
 interface WizardPageProps {
   snapshot: AppSnapshot | null;
+  deployQueue?: DeployQueueController;
   onRefresh: () => Promise<void>;
   onComplete: () => void;
   onNavigate?: (page: PageId) => void;
@@ -58,42 +75,15 @@ const TOOLKITS: ToolkitId[] = [
   'desktop',
 ];
 
-function formatElapsed(totalSecs: number): string {
-  const m = Math.floor(totalSecs / 60);
-  const s = totalSecs % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function formatPhaseLabel(p: DownloadProgress, t: (key: string) => string): string {
-  switch (p.phase) {
-    case 'probing':
-      return t('wizard.phaseProbing');
-    case 'downloading':
-      return t('wizard.phaseDownloading');
-    case 'verifying':
-      return t('wizard.phaseVerifying');
-    case 'extracting':
-      return t('wizard.phaseExtracting');
-    case 'initializing':
-      return t('wizard.phaseInitializing');
-    case 'provisioning':
-      return t('wizard.phaseProvisioning');
-    case 'done':
-      return t('wizard.phaseDone');
-    case 'error':
-      return p.error || 'Error';
-    default:
-      return p.phase;
-  }
-}
-
 export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   snapshot,
+  deployQueue,
   onRefresh,
   onComplete,
   onNavigate,
 }) => {
   const { t } = useTranslation();
+  const toast = useToast();
 
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
   const [doctorBusy, setDoctorBusy] = useState(false);
@@ -102,11 +92,19 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   const [whpxNotice, setWhpxNotice] = useState<string | null>(null);
 
   const [instanceName, setInstanceName] = useState('');
+  const [guestUsername, setGuestUsername] = useState('');
+  const [rootPassword, setRootPassword] = useState('');
+  const [showRootPassword, setShowRootPassword] = useState(false);
+  const [credentialError, setCredentialError] = useState<string | null>(null);
   const [distro, setDistro] = useState<DistroId>('debian13');
   const [selectedToolkits, setSelectedToolkits] = useState<ToolkitId[]>([
     'net_core',
     'packet_sec',
   ]);
+  const [advancedPkgsOpen, setAdvancedPkgsOpen] = useState(false);
+  const [customPackages, setCustomPackages] = useState<string[]>([]);
+  const [customPkgInput, setCustomPkgInput] = useState('');
+  const [customPkgError, setCustomPkgError] = useState<string | null>(null);
   const [vcpus, setVcpus] = useState(2);
   const [memoryMb, setMemoryMb] = useState(1536);
 
@@ -120,9 +118,7 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   );
   const [proxyDetectBusy, setProxyDetectBusy] = useState(false);
   const [downloadRouteError, setDownloadRouteError] = useState<string | null>(null);
-  const [progress, setProgress] = useState<DownloadProgress | null>(null);
-  const [deploying, setDeploying] = useState(false);
-  const [deployElapsedSecs, setDeployElapsedSecs] = useState(0);
+  const [enqueueNotice, setEnqueueNotice] = useState<string | null>(null);
   const [diagnosis, setDiagnosis] = useState<FailureDiagnosis | null>(null);
   const [diagnosisScope, setDiagnosisScope] = useState<'top' | 'step3'>('top');
   const [remediationBusy, setRemediationBusy] = useState<RemediationActionKind | null>(null);
@@ -130,21 +126,10 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   const [logEntries, setLogEntries] = useState<LogLineEntry[]>([]);
   const [logsOpen, setLogsOpen] = useState(false);
   const [logsReloading, setLogsReloading] = useState(false);
-  const logSeqRef = useRef(0);
 
   const [localPath, setLocalPath] = useState('');
   const [importing, setImporting] = useState(false);
   const { schedule } = useSafeTimeout();
-
-  useEffect(() => {
-    if (!deploying) return;
-    const started = Date.now();
-    setDeployElapsedSecs(0);
-    const id = window.setInterval(() => {
-      setDeployElapsedSecs(Math.floor((Date.now() - started) / 1000));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [deploying]);
 
   const reportFailure = useCallback(async (err: unknown, scope: 'top' | 'step3' = 'step3') => {
     const msg = err instanceof Error ? err.message : String(err);
@@ -165,31 +150,11 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
     }
   }, []);
 
-  const appendLogLines = useCallback((source: string, lines: string[]) => {
-    if (lines.length === 0) return;
-    setLogEntries((prev) => {
-      const next = [
-        ...prev,
-        ...lines.map((text) => {
-          logSeqRef.current += 1;
-          return { id: logSeqRef.current, source, text };
-        }),
-      ];
-      return next.length > 600 ? next.slice(next.length - 600) : next;
-    });
-  }, []);
-
   const handleLoadLastLog = useCallback(async () => {
     setLogsReloading(true);
     try {
       const lines = await ipc.tailSerialLog(160);
-      logSeqRef.current = 0;
-      setLogEntries(
-        lines.map((text, idx) => {
-          logSeqRef.current = idx + 1;
-          return { id: idx + 1, source: 'serial', text };
-        })
-      );
+      setLogEntries(lines.map((text, idx) => ({ id: idx + 1, source: 'serial', text })));
       setLogsOpen(true);
     } finally {
       setLogsReloading(false);
@@ -227,6 +192,34 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   const handleSelectDistro = (nextDistro: DistroId) => {
     setDistro(nextDistro);
     setMirrors([]);
+  };
+
+  const handleToggleSingleTool = (kit: ToolkitId, pkg: string) => {
+    if (selectedToolkits.includes(kit)) {
+      const siblings = getToolkitPackagesForDistro(distro, kit).filter((p) => p !== pkg);
+      setSelectedToolkits((prev) => prev.filter((k) => k !== kit));
+      setCustomPackages((prev) => Array.from(new Set([...prev, ...siblings])));
+      return;
+    }
+    setCustomPackages((prev) =>
+      prev.includes(pkg) ? prev.filter((p) => p !== pkg) : [...prev, pkg]
+    );
+  };
+
+  const handleAddCustomPackages = (raw: string = customPkgInput) => {
+    const { valid, invalid } = parsePackageInput(raw);
+    if (invalid.length > 0) {
+      setCustomPkgError(t('wizard.customPkgInvalid', { names: invalid.join(', ') }));
+      return;
+    }
+    if (valid.length === 0) return;
+    setCustomPkgError(null);
+    setCustomPackages((prev) => Array.from(new Set([...prev, ...valid])).slice(0, 64));
+    if (raw === customPkgInput) setCustomPkgInput('');
+  };
+
+  const handleRemoveCustomPackage = (pkg: string) => {
+    setCustomPackages((prev) => prev.filter((p) => p !== pkg));
   };
 
   const resolveDownloadProxy = ():
@@ -269,7 +262,11 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
     setMirrorBusy(true);
     setDiagnosis(null);
     try {
-      const list = await ipc.probeMirrors(tier, distro, route.useProxy, route.port);
+      const list = await toast.track(
+        t('toast.mirrorProbing'),
+        () => ipc.probeMirrors(tier, distro, route.useProxy, route.port),
+        { success: t('toast.mirrorProbed') }
+      );
       setMirrors(list);
     } catch (e) {
       await reportFailure(e);
@@ -285,32 +282,45 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
     }
     const route = resolveDownloadProxy();
     if (!route.ok) return;
-    setDeploying(true);
+    const userErr = validateGuestUsername(guestUsername);
+    if (userErr === 'invalid_format') {
+      setCredentialError(t('wizard.guestUsernameInvalid'));
+      return;
+    }
+    if (userErr === 'reserved') {
+      setCredentialError(t('wizard.guestUsernameReserved'));
+      return;
+    }
+    if (rootPassword.length > 128 || /[\0\r\n\u0085\u2028\u2029]/.test(rootPassword)) {
+      setCredentialError(t('wizard.rootPasswordInvalid'));
+      return;
+    }
+    setCredentialError(null);
     setDiagnosis(null);
     setRemediationFeedback(null);
-    setProgress(null);
-    setLogEntries([]);
-    logSeqRef.current = 0;
-    setLogsOpen(true);
-    try {
-      const targetName = instanceName.trim() || t(`distro.${distro}`);
-      await ipc.createInstance(
-        targetName,
+    const targetName = instanceName.trim();
+    const displayName = targetName || defaultInstanceName;
+
+    if (deployQueue) {
+      deployQueue.enqueue({
+        name: targetName,
+        displayName,
         distro,
-        selectedToolkits,
+        toolkits: selectedToolkits,
         vcpus,
         memoryMb,
-        (p) => setProgress(p),
-        (chunk) => appendLogLines(chunk.source, chunk.lines),
-        route.useProxy,
-        route.port
-      );
-      await onRefresh();
-    } catch (e) {
-      setProgress(null);
-      await reportFailure(e, 'step3');
-    } finally {
-      setDeploying(false);
+        useProxy: route.useProxy,
+        proxyPort: route.port,
+        guestUsername: guestUsername.trim() || null,
+        rootPassword: rootPassword || null,
+        customPackages,
+      });
+      setInstanceName('');
+      setRootPassword('');
+      const notice = t('queue.enqueuedNotice', { name: displayName });
+      setEnqueueNotice(notice);
+      toast.info(notice);
+      schedule(() => setEnqueueNotice(null), 3500);
     }
   };
 
@@ -327,7 +337,10 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
     }
   };
 
-  const handleRemediationAction = async (act: RemediationAction) => {
+  const handleRemediationAction = async (
+    act: RemediationAction,
+    job?: DeployQueueItem
+  ) => {
     setRemediationBusy(act.kind);
     setRemediationFeedback(null);
     try {
@@ -385,7 +398,11 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
           break;
         }
         case 'retry_deploy':
-          await handleDeploy();
+          if (job && deployQueue) {
+            deployQueue.retryJob(job.id);
+          } else {
+            await handleDeploy();
+          }
           break;
       }
     } catch (e) {
@@ -414,7 +431,11 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
     setImporting(true);
     setDiagnosis(null);
     try {
-      await ipc.importLocalImage(tier, localPath.trim());
+      await toast.track(
+        t('toast.importingImage'),
+        () => ipc.importLocalImage(tier, localPath.trim()),
+        { success: t('toast.imageImported') }
+      );
       await onRefresh();
       onComplete();
     } catch (e) {
@@ -431,18 +452,25 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
     schedule(() => setCopiedDism(false), 1500);
   };
 
-  const progressPct = (() => {
-    if (!progress) return 0;
-    if (progress.phase === 'done') return 100;
-    if (progress.step_index != null && progress.step_total != null && progress.step_total > 0) {
-      return Math.round((progress.step_index / progress.step_total) * 100);
-    }
-    if (progress.total_bytes > 0) {
-      return Math.min(100, Math.round((progress.downloaded_bytes / progress.total_bytes) * 100));
-    }
-    return 10;
-  })();
-
+  const existingInstances = snapshot?.config.instances ?? [];
+  const queuedPlaceholders: VmInstance[] = (deployQueue?.jobs ?? [])
+    .filter((j) => j.status === 'queued' || j.status === 'running')
+    .map((j) => ({
+      id: j.id,
+      name: j.params.displayName,
+      distro: j.params.distro,
+      tier: j.params.toolkits.includes('desktop') ? 'desktop' : 'base',
+      toolkits: j.params.toolkits,
+      vcpus: j.params.vcpus,
+      memory_mb: j.params.memoryMb,
+      provisioned: false,
+      legacy_prebuilt: false,
+      created_at: '',
+    }));
+  const allKnownInstances = [...existingInstances, ...queuedPlaceholders];
+  const defaultInstanceName = suggestDefaultInstanceName(distro, allKnownInstances);
+  const defaultGuestUsername = suggestDefaultGuestUsername(distro, allKnownInstances);
+  const queueBusy = Boolean(deployQueue && deployQueue.runningCount > 0);
   const installDrive = doctor?.install_drive ?? snapshot?.install_drive;
   const nonSystemDrive = Boolean(installDrive && !installDrive.on_system_drive);
   const doctorHasWarn = Boolean(doctor?.checks.some((c) => c.status === 'warn'));
@@ -614,9 +642,69 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
               className="field-input"
               value={instanceName}
               onChange={(e) => setInstanceName(e.target.value)}
-              placeholder={t('wizard.instanceNamePlaceholder')}
+              placeholder={defaultInstanceName}
             />
           </div>
+
+          <div className="two-col">
+            <div>
+              <label className="field-label" htmlFor="wiz-guest-user">
+                {t('wizard.guestUsername')}
+              </label>
+              <input
+                id="wiz-guest-user"
+                type="text"
+                className="field-input font-mono-code"
+                autoComplete="off"
+                value={guestUsername}
+                onChange={(e) => {
+                  setGuestUsername(e.target.value);
+                  setCredentialError(null);
+                }}
+                placeholder={defaultGuestUsername}
+              />
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                {t('wizard.guestUsernameHint', { user: defaultGuestUsername })}
+              </div>
+            </div>
+            <div>
+              <label className="field-label" htmlFor="wiz-root-pass">
+                {t('wizard.rootPassword')}
+              </label>
+              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input
+                  id="wiz-root-pass"
+                  type={showRootPassword ? 'text' : 'password'}
+                  className="field-input font-mono-code"
+                  style={{ flex: 1, minWidth: 0 }}
+                  autoComplete="new-password"
+                  value={rootPassword}
+                  onChange={(e) => {
+                    setRootPassword(e.target.value);
+                    setCredentialError(null);
+                  }}
+                  placeholder={t('wizard.rootPasswordPlaceholder')}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label={showRootPassword ? t('wizard.hidePassword') : t('wizard.showPassword')}
+                  onClick={() => setShowRootPassword((s) => !s)}
+                >
+                  {showRootPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
+              <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 4 }}>
+                {t('wizard.rootPasswordHint')}
+              </div>
+            </div>
+          </div>
+
+          {credentialError && (
+            <div className="field-error" role="alert" style={{ marginTop: -6 }}>
+              {credentialError}
+            </div>
+          )}
 
           <div>
             <div className="field-label">{t('wizard.distroSelect')}</div>
@@ -641,7 +729,22 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
           </div>
 
           <div>
-            <div className="field-label">{t('wizard.toolkitSelect')}</div>
+            <div className="row-between" style={{ marginBottom: 8 }}>
+              <div className="field-label" style={{ margin: 0 }}>{t('wizard.toolkitSelect')}</div>
+              <button
+                type="button"
+                className={`btn btn-sm ${advancedPkgsOpen ? 'btn-primary' : ''}`}
+                aria-expanded={advancedPkgsOpen}
+                onClick={() => setAdvancedPkgsOpen((v) => !v)}
+              >
+                <SlidersHorizontal size={13} />
+                <span>
+                  {customPackages.length > 0
+                    ? `${t('wizard.advancedPkgsBtn')} (${customPackages.length})`
+                    : t('wizard.advancedPkgsBtn')}
+                </span>
+              </button>
+            </div>
             <div className="toolkit-grid">
               {TOOLKITS.map((kit) => {
                 const checked = selectedToolkits.includes(kit);
@@ -662,6 +765,126 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
                 );
               })}
             </div>
+
+            {advancedPkgsOpen && (
+              <div className="advanced-pkg-panel">
+                <div className="field-label" style={{ marginBottom: 6 }}>
+                  {t('wizard.advancedSingleTitle')}
+                </div>
+                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 10 }}>
+                  {t('wizard.advancedSingleHint')}
+                </div>
+                <div className="section-gap" style={{ gap: 10 }}>
+                  {TOOLKITS.filter((k) => k !== 'desktop').map((kit) => {
+                    const kitChecked = selectedToolkits.includes(kit);
+                    return (
+                      <div key={kit}>
+                        <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
+                          {t(`toolkit.${kit}`)}
+                        </div>
+                        <div className="pkg-chip-grid">
+                          {getToolkitPackagesForDistro(distro, kit).map((pkg) => {
+                            const active = kitChecked || customPackages.includes(pkg);
+                            return (
+                              <button
+                                key={`${kit}-${pkg}`}
+                                type="button"
+                                className={`pkg-chip font-mono-code${active ? ' selected' : ''}`}
+                                aria-pressed={active}
+                                onClick={() => handleToggleSingleTool(kit, pkg)}
+                              >
+                                {pkg}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
+                  <label className="field-label" htmlFor="wiz-custom-pkgs">
+                    {t('wizard.customPkgLabel', {
+                      mgr: distro === 'centos_stream9' || distro === 'fedora42' ? 'dnf' : 'apt',
+                    })}
+                  </label>
+                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                    <input
+                      id="wiz-custom-pkgs"
+                      type="text"
+                      className="field-input font-mono-code"
+                      style={{ flex: 1, minWidth: 0 }}
+                      value={customPkgInput}
+                      onChange={(e) => {
+                        setCustomPkgInput(e.target.value);
+                        setCustomPkgError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleAddCustomPackages();
+                        }
+                      }}
+                      placeholder={t('wizard.customPkgPlaceholder')}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => handleAddCustomPackages()}
+                    >
+                      <Plus size={13} />
+                      <span>{t('wizard.customPkgAdd')}</span>
+                    </button>
+                  </div>
+                  {customPkgError && (
+                    <div className="field-error" role="alert" style={{ marginTop: 6 }}>
+                      {customPkgError}
+                    </div>
+                  )}
+                  <div className="pkg-chip-grid" style={{ marginTop: 8 }}>
+                    {POPULAR_EXTRA_PACKAGES.map((pkg) => {
+                      const added = customPackages.includes(pkg);
+                      return (
+                        <button
+                          key={`pop-${pkg}`}
+                          type="button"
+                          className={`pkg-chip font-mono-code${added ? ' selected' : ''}`}
+                          onClick={() =>
+                            added
+                              ? handleRemoveCustomPackage(pkg)
+                              : handleAddCustomPackages(pkg)
+                          }
+                        >
+                          + {pkg}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {customPackages.length > 0 && (
+                    <div style={{ marginTop: 10 }}>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 6 }}>
+                        {t('wizard.customPkgQueued', { count: customPackages.length })}
+                      </div>
+                      <div className="pkg-chip-grid">
+                        {customPackages.map((pkg) => (
+                          <button
+                            key={`q-${pkg}`}
+                            type="button"
+                            className="pkg-chip font-mono-code selected"
+                            aria-label={`${t('ports.deleteBtn')} ${pkg}`}
+                            onClick={() => handleRemoveCustomPackage(pkg)}
+                          >
+                            <span>{pkg}</span>
+                            <X size={11} />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="two-col">
@@ -705,7 +928,7 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
             type="button"
             className="btn btn-sm"
             onClick={handleProbeMirrors}
-            disabled={mirrorBusy || deploying}
+            disabled={mirrorBusy}
           >
             <RefreshCw size={13} />
             <span>{t('wizard.probeMirrors')}</span>
@@ -724,7 +947,7 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
                 type="button"
                 className={`log-filter-btn${!downloadUseProxy ? ' active' : ''}`}
                 aria-pressed={!downloadUseProxy}
-                disabled={deploying || mirrorBusy}
+                disabled={mirrorBusy}
                 onClick={() => {
                   setDownloadUseProxy(false);
                   setDownloadRouteError(null);
@@ -736,7 +959,7 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
                 type="button"
                 className={`log-filter-btn${downloadUseProxy ? ' active' : ''}`}
                 aria-pressed={downloadUseProxy}
-                disabled={deploying || mirrorBusy}
+                disabled={mirrorBusy}
                 onClick={() => {
                   setDownloadUseProxy(true);
                   setDownloadRouteError(null);
@@ -757,7 +980,7 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
                 aria-label={t('settings.proxyPort')}
                 className="download-proxy-input font-mono-code"
                 value={downloadProxyPort}
-                disabled={deploying || mirrorBusy}
+                disabled={mirrorBusy}
                 onChange={(e) => {
                   setDownloadProxyPort(e.target.value);
                   setDownloadRouteError(null);
@@ -767,7 +990,7 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
               <button
                 type="button"
                 className="btn btn-xs"
-                disabled={deploying || mirrorBusy || proxyDetectBusy}
+                disabled={mirrorBusy || proxyDetectBusy}
                 onClick={() => void handleDetectDownloadProxy()}
               >
                 {t('settings.detectProxyBtn')}
@@ -828,65 +1051,60 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
             type="button"
             className="btn btn-primary"
             onClick={handleDeploy}
-            disabled={deploying || importing || deployBlocked}
+            disabled={importing || deployBlocked}
           >
             <Download size={15} />
-            <span>{deploying ? t('wizard.deployProgress') : t('wizard.startDeploy')}</span>
+            <span>{t('wizard.startDeploy')}</span>
           </button>
 
-          <button
-            type="button"
-            className="btn"
-            onClick={() => {
-              if (!logsOpen && logEntries.length === 0) {
-                void handleLoadLastLog();
-              } else {
-                setLogsOpen((v) => !v);
-              }
-            }}
-          >
-            <Terminal size={14} />
-            <span>{logsOpen ? t('wizard.hideLogs') : t('wizard.showLogs')}</span>
-          </button>
-
-          {progress?.phase === 'done' && (
-            <button type="button" className="btn" onClick={onComplete}>
-              <Rocket size={15} />
-              <span>{t('overview.title')}</span>
+          {(!deployQueue || deployQueue.jobs.length === 0) && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                if (!logsOpen && logEntries.length === 0) {
+                  void handleLoadLastLog();
+                } else {
+                  setLogsOpen((v) => !v);
+                }
+              }}
+            >
+              <Terminal size={14} />
+              <span>{logsOpen ? t('wizard.hideLogs') : t('wizard.showLogs')}</span>
             </button>
           )}
         </div>
 
-        {progress && (
-          <div style={{ marginTop: 14 }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, marginBottom: 6 }}>
-              <span>
-                {formatPhaseLabel(progress, t)}
-                {progress.step_index != null && progress.step_total != null
-                  ? ` (${progress.step_index}/${progress.step_total})`
-                  : ''}
-                {progress.stage_message ? ` - ${progress.stage_message}` : ''}
-              </span>
-              <span className="font-mono-code">
-                {progress.total_bytes > 0 && progress.step_total == null
-                  ? `${formatBytes(progress.downloaded_bytes)} / ${formatBytes(progress.total_bytes)} (${formatBps(progress.speed_bps)})`
-                  : `${progressPct}%`}
-                {deploying && deployElapsedSecs > 0 ? ` · ${formatElapsed(deployElapsedSecs)}` : ''}
-              </span>
-            </div>
-            <div className="hairline-track thick stacked">
-              <div
-                className="hairline-layer"
-                style={{
-                  transform: `scaleX(${(progressPct / 100).toFixed(4)})`,
-                  background: 'var(--accent-primary)',
-                }}
-              />
-            </div>
+        {enqueueNotice && (
+          <div className="notice-banner" role="status" style={{ marginTop: 12 }}>
+            {enqueueNotice}
           </div>
         )}
 
-        {logsOpen && (
+        {deployQueue && deployQueue.jobs.length > 0 && (
+          <div style={{ marginTop: 14 }}>
+            <DeployQueuePanel
+              jobs={deployQueue.jobs}
+              nowMs={deployQueue.nowMs}
+              defaultExpandLogs
+              remediationBusy={remediationBusy}
+              remediationFeedback={remediationFeedback}
+              onCancel={deployQueue.cancelJob}
+              onRetry={deployQueue.retryJob}
+              onRemove={deployQueue.removeJob}
+              onClearFinished={deployQueue.clearFinished}
+              onDismissDiagnosis={deployQueue.dismissDiagnosis}
+              onSwitchToInstance={(id) => {
+                void ipc.switchInstance(id).then(() => onRefresh()).then(() => onComplete());
+              }}
+              onOpenOverview={onComplete}
+              onRemediationAction={(act, job) => void handleRemediationAction(act, job)}
+              onReloadSerialLog={handleLoadLastLog}
+            />
+          </div>
+        )}
+
+        {(!deployQueue || deployQueue.jobs.length === 0) && logsOpen && (
           <div style={{ marginTop: 14 }}>
             <ProvisionLogPanel
               entries={logEntries}
@@ -914,7 +1132,7 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
             <button
               type="button"
               className="btn"
-              disabled={!localPath.trim() || importing || deploying}
+              disabled={!localPath.trim() || importing || queueBusy}
               onClick={handleImportLocal}
             >
               <Upload size={14} />

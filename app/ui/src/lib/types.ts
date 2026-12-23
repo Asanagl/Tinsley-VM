@@ -10,8 +10,19 @@ export type VmState =
 
 export type ImageTier = 'base' | 'desktop';
 export type AccelMode = 'auto' | 'whpx' | 'tcg';
+export type BootMode = 'direct' | 'firmware';
 export type Protocol = 'tcp' | 'udp';
 export type DesktopMode = 'none' | 'vnc' | 'rdp';
+export type NetworkMode = 'nat' | 'sandbox' | 'custom_lan';
+
+export interface VmNetworkConfig {
+  mode: NetworkMode;
+  subnet_cidr: string;
+  guest_ip: string;
+  lan_segment: string;
+  allow_internet: boolean;
+  mac_address?: string;
+}
 
 export type DistroId =
   | 'debian13'
@@ -38,6 +49,9 @@ export interface VmInstance {
   provisioned: boolean;
   legacy_prebuilt: boolean;
   created_at: string;
+  guest_username?: string;
+  custom_packages?: string[];
+  network?: VmNetworkConfig;
 }
 
 export interface InstallDriveInfo {
@@ -85,6 +99,23 @@ export interface DoctorReport {
   install_drive?: InstallDriveInfo | null;
 }
 
+export type ShellKind = 'zsh' | 'bash';
+
+export interface ShellStatus {
+  default: string;
+  zsh_installed: boolean;
+  autosuggestions: boolean;
+  syntax_highlighting: boolean;
+  fzf: boolean;
+  zshrc_configured: boolean;
+}
+
+export interface ShellSetupResponse {
+  ok: boolean;
+  shell: ShellStatus;
+  log: string;
+}
+
 export interface HealthSnapshot {
   ready: boolean;
   cpu_percent: number;
@@ -103,6 +134,7 @@ export interface HealthSnapshot {
   capture_file?: string | null;
   primary_interface?: string;
   distro?: string | null;
+  shell?: ShellStatus | null;
   listening_ports: DetectedPort[];
 }
 
@@ -120,6 +152,9 @@ export interface VmConfig {
   instances?: VmInstance[];
   import_host_ssh_keys?: boolean;
   custom_ssh_public_keys?: string[];
+  fast_boot?: boolean;
+  close_to_tray?: boolean;
+  idle_reclaim?: boolean;
 }
 
 export interface RuntimeState {
@@ -137,6 +172,18 @@ export interface RuntimeState {
   qemu_pid?: number | null;
   error_message?: string | null;
   provisioning_stage?: string | null;
+  boot_mode?: BootMode | null;
+  boot_ms?: number | null;
+  agent_channel_port?: number | null;
+  network_mode?: NetworkMode | null;
+  guest_ip?: string | null;
+  lan_ip?: string | null;
+}
+
+export interface BalloonState {
+  configured_mb: number;
+  actual_mb: number;
+  reclaimed_mb: number;
 }
 
 export interface FileEntry {
@@ -198,10 +245,24 @@ export interface PackageInstallResponse {
   log: string;
 }
 
+export interface PackageSearchItem {
+  name: string;
+  summary: string;
+  installed: boolean;
+}
+
+export interface PackageSearchResponse {
+  distro: string;
+  pkg_manager: string;
+  query: string;
+  results: PackageSearchItem[];
+}
+
 export interface DesktopCredentials {
   username: string;
   vnc_password: string;
   rdp_password: string;
+  root_password?: string;
 }
 
 export interface SshSettingsResult {
@@ -225,6 +286,10 @@ export interface AppSnapshot {
   health: HealthSnapshot | null;
   host?: HostMetrics | null;
   install_drive?: InstallDriveInfo | null;
+  balloon?: BalloonState | null;
+  push_active?: boolean;
+  seq?: number;
+  instance_states?: Record<string, VmState>;
 }
 
 export type RemediationActionKind =

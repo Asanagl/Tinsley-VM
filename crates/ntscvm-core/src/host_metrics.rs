@@ -1,15 +1,17 @@
+use std::collections::HashMap;
+
 use crate::arch::HostMetrics;
 
 /// Stateful host CPU/RAM and QEMU process telemetry sampler.
 ///
 /// Tracks the previous system and process CPU tick counters across calls so each
-/// `sample()` invocation computes non-blocking interval percentages cleanly.
+/// `sample()` / `sample_pids()` invocation computes non-blocking interval percentages cleanly.
 #[derive(Debug, Default)]
 pub struct HostMetricsSampler {
     #[allow(dead_code)]
     prev_sys: Option<(u64, u64, u64)>,
     #[allow(dead_code)]
-    prev_proc: Option<(u32, u64)>,
+    prev_procs: HashMap<u32, u64>,
 }
 
 impl HostMetricsSampler {
@@ -18,19 +20,27 @@ impl HostMetricsSampler {
     }
 
     pub fn sample(&mut self, qemu_pid: Option<u32>) -> HostMetrics {
+        match qemu_pid.filter(|&p| p > 0) {
+            Some(pid) => self.sample_pids(&[pid]),
+            None => self.sample_pids(&[]),
+        }
+    }
+
+    /// Sample total host usage alongside the summed CPU/RAM footprint of all live QEMU PIDs.
+    pub fn sample_pids(&mut self, qemu_pids: &[u32]) -> HostMetrics {
         let logical_cores = std::thread::available_parallelism()
             .map(|n| n.get() as u32)
             .unwrap_or(1);
 
         #[cfg(windows)]
         {
-            self.sample_windows(logical_cores, qemu_pid)
+            self.sample_windows(logical_cores, qemu_pids)
         }
 
         #[cfg(not(windows))]
         {
-            let _ = qemu_pid;
-            self.prev_proc = None;
+            let _ = qemu_pids;
+            self.prev_procs.clear();
             HostMetrics {
                 logical_cores,
                 cpu_total_percent: 0.0,
@@ -105,19 +115,30 @@ mod win {
         pub(super) fn sample_windows(
             &mut self,
             logical_cores: u32,
-            qemu_pid: Option<u32>,
+            qemu_pids: &[u32],
         ) -> HostMetrics {
             let (ram_total_mb, ram_used_mb) = query_host_memory_mb();
             let (cpu_total_percent, sys_total_delta) = self.sample_system_cpu();
-            let (qemu_cpu_percent, qemu_ram_mb) = self.sample_process(qemu_pid, sys_total_delta);
+            let mut active_pids = std::collections::HashSet::with_capacity(qemu_pids.len());
+            let mut total_cpu = 0.0f64;
+            let mut total_ram_mb = 0u64;
+            for &pid in qemu_pids {
+                if pid == 0 || !active_pids.insert(pid) {
+                    continue;
+                }
+                let (cpu_pct, ram_mb) = self.sample_process(pid, sys_total_delta);
+                total_cpu += cpu_pct;
+                total_ram_mb = total_ram_mb.saturating_add(ram_mb);
+            }
+            self.prev_procs.retain(|pid, _| active_pids.contains(pid));
 
             HostMetrics {
                 logical_cores,
                 cpu_total_percent,
-                qemu_cpu_percent,
+                qemu_cpu_percent: round_tenths(total_cpu),
                 ram_total_mb,
                 ram_used_mb,
-                qemu_ram_mb,
+                qemu_ram_mb: total_ram_mb,
             }
         }
 
@@ -152,15 +173,10 @@ mod win {
             (pct, total_delta)
         }
 
-        fn sample_process(&mut self, qemu_pid: Option<u32>, sys_total_delta: u64) -> (f64, u64) {
-            let Some(pid) = qemu_pid.filter(|&p| p > 0) else {
-                self.prev_proc = None;
-                return (0.0, 0);
-            };
-
+        fn sample_process(&mut self, pid: u32, sys_total_delta: u64) -> (f64, u64) {
             let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if handle == 0 {
-                self.prev_proc = None;
+                self.prev_procs.remove(&pid);
                 return (0.0, 0);
             }
             let _guard = OwnedHandle(handle);
@@ -188,17 +204,17 @@ mod win {
                 )
             };
             if time_ok == 0 {
-                self.prev_proc = None;
+                self.prev_procs.remove(&pid);
                 return (0.0, qemu_ram_mb);
             }
 
             let proc_total =
                 filetime_to_u64(proc_kernel).saturating_add(filetime_to_u64(proc_user));
-            let prev = self.prev_proc.replace((pid, proc_total));
+            let prev = self.prev_procs.insert(pid, proc_total);
             let cpu_pct = match prev {
-                Some((prev_pid, prev_total)) if prev_pid == pid && sys_total_delta > 0 => {
+                Some(prev_total) if sys_total_delta > 0 => {
                     let proc_delta = proc_total.saturating_sub(prev_total);
-                    round_tenths((proc_delta as f64 / sys_total_delta as f64) * 100.0)
+                    (proc_delta as f64 / sys_total_delta as f64) * 100.0
                 }
                 _ => 0.0,
             };

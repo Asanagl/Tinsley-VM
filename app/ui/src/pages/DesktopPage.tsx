@@ -20,6 +20,7 @@ import {
 import type { AppSnapshot, DesktopCredentials, DownloadProgress } from '../lib/types';
 import { formatBytes, ipc } from '../lib/ipc';
 import { useSafeTimeout } from '../hooks/useSafeTimeout';
+import { useToast } from '../hooks/useToast';
 import { NoVncCanvas, type NoVncCanvasHandle } from '../components/NoVncCanvas';
 import type { PageId } from '../components/Sidebar';
 
@@ -35,6 +36,7 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
   onNavigate,
 }) => {
   const { t } = useTranslation();
+  const toast = useToast();
   const { config, runtime, health } = snapshot;
 
   const activeInstanceId = config.active_instance_id ?? runtime.instance_id ?? 'default';
@@ -60,7 +62,7 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
   const [reconnectKey, setReconnectKey] = useState(0);
   const [creds, setCreds] = useState<DesktopCredentials | null>(null);
   const [showCreds, setShowCreds] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<'rdp' | 'vnc' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'rdp' | 'vnc' | 'root' | null>(null);
   const [upgradeProgress, setUpgradeProgress] = useState<DownloadProgress | null>(null);
 
   const loadCredentials = useCallback(async () => {
@@ -102,7 +104,11 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
     setVncError(null);
     try {
       await loadCredentials();
-      await ipc.startDesktop('vnc');
+      await toast.track(
+        t('toast.desktopStarting'),
+        () => ipc.startDesktop('vnc'),
+        { success: t('toast.desktopStarted') }
+      );
       setReconnectKey((k) => k + 1);
       await onRefresh();
     } catch (e) {
@@ -117,7 +123,11 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
     setErrorMsg(null);
     try {
       await loadCredentials();
-      await ipc.openNativeRdp();
+      await toast.track(
+        t('toast.desktopStarting'),
+        () => ipc.openNativeRdp(),
+        { success: t('toast.desktopRdpOpened') }
+      );
       setShowCreds(true);
       await onRefresh();
     } catch (e) {
@@ -131,7 +141,11 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
     setBusy(true);
     setErrorMsg(null);
     try {
-      await ipc.stopDesktop();
+      await toast.track(
+        t('toast.desktopStopping'),
+        () => ipc.stopDesktop(),
+        { success: t('toast.desktopStopped') }
+      );
       await onRefresh();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -154,8 +168,11 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
         : `${displayPrefix}; export DISPLAY; nohup xfce4-terminal >/dev/null 2>&1 &`;
     try {
       await ipc.execInGuest(cmd);
+      toast.success(t('toast.desktopLaunched', { app }));
     } catch (e) {
-      setErrorMsg(e instanceof Error ? e.message : String(e));
+      const msg = e instanceof Error ? e.message : String(e);
+      setErrorMsg(msg);
+      toast.error(t('toast.actionFailed', { msg }));
     }
   };
 
@@ -164,7 +181,11 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
     setErrorMsg(null);
     setUpgradeProgress(null);
     try {
-      await ipc.upgradeToDesktop((p) => setUpgradeProgress(p));
+      await toast.track(
+        t('toast.desktopUpgrading'),
+        () => ipc.upgradeToDesktop((p) => setUpgradeProgress(p)),
+        { success: t('toast.desktopUpgraded') }
+      );
       await onRefresh();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -183,7 +204,7 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
     }
   };
 
-  const handleCopyPassword = async (which: 'rdp' | 'vnc', val: string) => {
+  const handleCopyPassword = async (which: 'rdp' | 'vnc' | 'root', val: string) => {
     await navigator.clipboard?.writeText(val).catch(() => {});
     setCopiedKey(which);
     schedule(() => setCopiedKey(null), 1500);
@@ -431,6 +452,22 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
                 </button>
               </div>
             </div>
+            {creds.root_password && (
+              <div className="divider-row">
+                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('desktop.rootPass')}</span>
+                <div className="btn-group">
+                  <span className="font-mono-code">{creds.root_password}</span>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => handleCopyPassword('root', creds.root_password!)}
+                  >
+                    {copiedKey === 'root' ? <Check size={13} /> : <Copy size={13} />}
+                    <span>{copiedKey === 'root' ? t('wizard.copied') : t('desktop.copyPass')}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </section>
       )}

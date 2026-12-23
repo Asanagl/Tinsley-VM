@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import shutil
 import signal
 import struct
 from typing import Any, Protocol
@@ -21,22 +22,77 @@ class GuestUserUnavailableError(RuntimeError):
     """Raised when the unprivileged guest user `ntsc` does not exist on POSIX."""
 
 
-def get_ntsc_identity() -> tuple[int, int, list[int], str, str] | None:
-    """Resolve (uid, gid, supplementary_gids, home_dir, shell) for user `ntsc` on POSIX."""
+ALLOWED_SHELLS = ("zsh", "bash", "sh")
+
+
+def _is_valid_shell_path(path: str | None) -> bool:
+    if not path:
+        return False
+    low = path.lower()
+    if low.endswith("nologin") or low.endswith("/false") or low == "false":
+        return False
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _locate_shell(name: str) -> str | None:
+    if name not in ALLOWED_SHELLS:
+        return None
+    for candidate in (shutil.which(name), f"/usr/bin/{name}", f"/bin/{name}"):
+        if candidate and _is_valid_shell_path(candidate):
+            return candidate
+    return None
+
+
+def resolve_preferred_shell(
+    pw_shell: str | None = None,
+    requested: str | None = None,
+) -> str:
+    """Resolve the best interactive login shell (preferring zsh over bash/sh)."""
+    req = (requested or "").strip().lower()
+    if req in ALLOWED_SHELLS:
+        found = _locate_shell(req)
+        if found:
+            return found
+
+    if pw_shell and pw_shell.lower().endswith("zsh") and _is_valid_shell_path(pw_shell):
+        return pw_shell
+
+    zsh_path = _locate_shell("zsh")
+    if zsh_path:
+        return zsh_path
+
+    if _is_valid_shell_path(pw_shell):
+        return str(pw_shell)
+
+    bash_path = _locate_shell("bash")
+    if bash_path:
+        return bash_path
+
+    return "/bin/sh"
+
+
+def get_guest_identity(username: str = "ntsc") -> tuple[int, int, list[int], str, str] | None:
+    """Resolve (uid, gid, supplementary_gids, home_dir, shell) for guest user on POSIX."""
     if os.name != "posix":
         return None
+    target = (username or "ntsc").strip() or "ntsc"
     try:
-        pw = pwd.getpwnam("ntsc")
+        pw = pwd.getpwnam(target)
     except KeyError:
         return None
 
     try:
-        extra_gids = os.getgrouplist("ntsc", pw.pw_gid)
+        extra_gids = os.getgrouplist(target, pw.pw_gid)
     except Exception:
         extra_gids = [pw.pw_gid]
 
-    shell = "/bin/bash" if os.path.exists("/bin/bash") else (pw.pw_shell or "/bin/sh")
+    shell = resolve_preferred_shell(pw.pw_shell)
     return pw.pw_uid, pw.pw_gid, extra_gids, pw.pw_dir, shell
+
+
+def get_ntsc_identity() -> tuple[int, int, list[int], str, str] | None:
+    """Backward-compatible wrapper resolving user `ntsc`."""
+    return get_guest_identity("ntsc")
 
 
 def clamp_dimensions(cols: int, rows: int) -> tuple[int, int]:
@@ -183,24 +239,30 @@ async def spawn_pty_shell(
     cols: int = 80,
     rows: int = 24,
     cwd: str | None = None,
+    username: str = "ntsc",
+    shell: str | None = None,
 ) -> PtySession:
     """Spawn an interactive shell session (POSIX PTY on Linux, pipe shim on Windows)."""
     c, r = clamp_dimensions(cols, rows)
+    target_user = (username or "ntsc").strip() or "ntsc"
     if os.name == "posix":
-        ident = get_ntsc_identity()
+        ident = get_guest_identity(target_user)
         if ident is None:
-            raise GuestUserUnavailableError("Guest user 'ntsc' does not exist")
-        uid, gid, extra_gids, home_dir, shell = ident
+            raise GuestUserUnavailableError(f"Guest user '{target_user}' does not exist")
+        uid, gid, extra_gids, home_dir, default_shell = ident
+        chosen_shell = resolve_preferred_shell(default_shell, requested=shell)
         master_fd, slave_fd = pty.openpty()
         env = {k: v for k, v in os.environ.items() if not k.startswith("NTSCVM_")}
         env.setdefault("TERM", "xterm-256color")
+        env.setdefault("COLORTERM", "truecolor")
+        env.setdefault("LANG", "C.UTF-8")
 
         kwargs: dict[str, Any] = {}
         work_dir = cwd or (home_dir if os.path.isdir(home_dir) else "/")
         env["HOME"] = home_dir
-        env["USER"] = "ntsc"
-        env["LOGNAME"] = "ntsc"
-        env["SHELL"] = shell
+        env["USER"] = target_user
+        env["LOGNAME"] = target_user
+        env["SHELL"] = chosen_shell
 
         if os.geteuid() == 0:
             tty_gid = gid
@@ -219,7 +281,7 @@ async def spawn_pty_shell(
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                shell,
+                chosen_shell,
                 "-l",
                 stdin=slave_fd,
                 stdout=slave_fd,

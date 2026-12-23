@@ -119,6 +119,26 @@ impl AppPaths {
         self.instance_vm_dir(instance_id).join("qemu.pid")
     }
 
+    pub fn instance_boot_dir(&self, instance_id: &str) -> PathBuf {
+        self.instance_vm_dir(instance_id).join("boot")
+    }
+
+    pub fn instance_boot_kernel(&self, instance_id: &str) -> PathBuf {
+        self.instance_boot_dir(instance_id).join("vmlinuz")
+    }
+
+    pub fn instance_boot_initrd(&self, instance_id: &str) -> PathBuf {
+        self.instance_boot_dir(instance_id).join("initrd.img")
+    }
+
+    pub fn instance_boot_metadata(&self, instance_id: &str) -> PathBuf {
+        self.instance_boot_dir(instance_id).join("boot.json")
+    }
+
+    pub fn instance_boot_metadata_bad(&self, instance_id: &str) -> PathBuf {
+        self.instance_boot_dir(instance_id).join("boot.json.bad")
+    }
+
     /// Enumerate all VM directories (legacy `vm/` if it contains disks + any `vm/<id>/` subdirs).
     pub fn all_instance_vm_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = Vec::new();

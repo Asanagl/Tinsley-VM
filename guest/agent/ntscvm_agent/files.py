@@ -29,14 +29,14 @@ def sanitize_upload_filename(raw_name: str) -> str:
     return name
 
 
-def chown_ntsc(path: Path, recursive: bool = False) -> None:
-    """Set ownership to ntsc:ntsc when running on POSIX with ntsc user."""
+def chown_guest(path: Path, username: str = "ntsc", recursive: bool = False) -> None:
+    """Set ownership to `<username>:<username>` when running on POSIX."""
     if os.name != "posix":
         return
     try:
         import pwd
 
-        pw = pwd.getpwnam("ntsc")
+        pw = pwd.getpwnam(username)
     except (ImportError, KeyError):
         return
 
@@ -59,20 +59,30 @@ def chown_ntsc(path: Path, recursive: bool = False) -> None:
         pass
 
 
-def _strip_home_prefix(rel_path: str) -> str:
-    """Normalize incoming path, stripping optional /home/ntsc prefix."""
+def chown_ntsc(path: Path, recursive: bool = False) -> None:
+    """Backward-compatible wrapper setting ownership to `ntsc:ntsc`."""
+    chown_guest(path, "ntsc", recursive=recursive)
+
+
+def _strip_home_prefix(rel_path: str, guest_username: str = "ntsc") -> str:
+    """Normalize incoming path, stripping optional `/home/<user>` or `/home/ntsc` prefix."""
     raw = rel_path.strip().replace("\\", "/")
-    if raw == "/home/ntsc" or raw == "/home/ntsc/":
-        return ""
-    if raw.startswith("/home/ntsc/"):
-        raw = raw[len("/home/ntsc/") :]
+    prefixes = [f"/home/{guest_username}"] if guest_username else []
+    if "/home/ntsc" not in prefixes:
+        prefixes.append("/home/ntsc")
+    for prefix in prefixes:
+        if raw == prefix or raw == f"{prefix}/":
+            return ""
+        if raw.startswith(f"{prefix}/"):
+            raw = raw[len(prefix) + 1 :]
+            break
     return raw.lstrip("/")
 
 
-def resolve_safe_path(root: Path, rel_path: str) -> Path:
+def resolve_safe_path(root: Path, rel_path: str, *, guest_username: str = "ntsc") -> Path:
     """Resolve rel_path strictly inside root, rejecting traversal and symlink escapes."""
     resolved_root = root.resolve()
-    cleaned = _strip_home_prefix(rel_path)
+    cleaned = _strip_home_prefix(rel_path, guest_username=guest_username)
     if not cleaned:
         return resolved_root
 
@@ -94,10 +104,10 @@ def resolve_safe_path(root: Path, rel_path: str) -> Path:
     return candidate
 
 
-def list_directory(root: Path, rel_path: str = "") -> dict[str, Any]:
+def list_directory(root: Path, rel_path: str = "", *, guest_username: str = "ntsc") -> dict[str, Any]:
     """List files and subdirectories under a safe path without crashing on symlinks."""
     resolved_root = root.resolve()
-    target = resolve_safe_path(resolved_root, rel_path)
+    target = resolve_safe_path(resolved_root, rel_path, guest_username=guest_username)
     if not target.exists():
         raise FileNotFoundError(f"Path not found: {rel_path}")
     if not target.is_dir():
@@ -151,16 +161,22 @@ def list_directory(root: Path, rel_path: str = "") -> dict[str, Any]:
     }
 
 
-def write_uploaded_file(root: Path, rel_path: str, data: bytes) -> dict[str, Any]:
-    """Atomically write uploaded bytes to a safe path inside root, owned by ntsc."""
+def write_uploaded_file(
+    root: Path,
+    rel_path: str,
+    data: bytes,
+    *,
+    guest_username: str = "ntsc",
+) -> dict[str, Any]:
+    """Atomically write uploaded bytes to a safe path inside root, owned by guest user."""
     resolved_root = root.resolve()
-    target = resolve_safe_path(resolved_root, rel_path)
+    target = resolve_safe_path(resolved_root, rel_path, guest_username=guest_username)
     if target == resolved_root:
         raise ValueError("Target file path cannot be the root directory")
     if target.is_dir():
         raise IsADirectoryError(f"Target path is a directory: {rel_path}")
 
-    # Track newly created parent directories so we can chown them to ntsc:ntsc
+    # Track newly created parent directories so we can chown them to guest user
     missing_parents: list[Path] = []
     cur = target.parent
     while cur != resolved_root and not cur.exists():
@@ -169,19 +185,19 @@ def write_uploaded_file(root: Path, rel_path: str, data: bytes) -> dict[str, Any
 
     target.parent.mkdir(parents=True, exist_ok=True)
     for parent in reversed(missing_parents):
-        chown_ntsc(parent)
+        chown_guest(parent, guest_username)
 
     tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.upload.tmp")
     try:
         tmp.write_bytes(data)
-        chown_ntsc(tmp)
+        chown_guest(tmp, guest_username)
         os.replace(tmp, target)
     except Exception:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
         raise
 
-    chown_ntsc(target)
+    chown_guest(target, guest_username)
     return {
         "path": target.relative_to(resolved_root).as_posix(),
         "size": len(data),
@@ -193,10 +209,12 @@ async def stream_uploaded_part(
     rel_path: str,
     part: Any,
     max_bytes: int = 256 * 1024 * 1024,
+    *,
+    guest_username: str = "ntsc",
 ) -> dict[str, Any]:
     """Stream an aiohttp multipart body to disk in 64 KiB chunks with strict size bound."""
     resolved_root = root.resolve()
-    target = resolve_safe_path(resolved_root, rel_path)
+    target = resolve_safe_path(resolved_root, rel_path, guest_username=guest_username)
     if target == resolved_root:
         raise ValueError("Target file path cannot be the root directory")
     if target.is_dir():
@@ -210,7 +228,7 @@ async def stream_uploaded_part(
 
     target.parent.mkdir(parents=True, exist_ok=True)
     for parent in reversed(missing_parents):
-        chown_ntsc(parent)
+        chown_guest(parent, guest_username)
 
     tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.upload.tmp")
     total = 0
@@ -224,14 +242,14 @@ async def stream_uploaded_part(
                 if total > max_bytes:
                     raise UploadTooLargeError(f"Uploaded file exceeds {max_bytes} byte limit")
                 fh.write(chunk)
-        chown_ntsc(tmp)
+        chown_guest(tmp, guest_username)
         os.replace(tmp, target)
     except Exception:
         if tmp.exists():
             tmp.unlink(missing_ok=True)
         raise
 
-    chown_ntsc(target)
+    chown_guest(target, guest_username)
     return {
         "path": target.relative_to(resolved_root).as_posix(),
         "size": total,

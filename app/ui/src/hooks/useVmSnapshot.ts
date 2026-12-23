@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { ipc } from '../lib/ipc';
+import { ipc, isTauriRuntime } from '../lib/ipc';
 import { reconcileSnapshot } from '../lib/snapshot';
 import type { AppSnapshot } from '../lib/types';
 
 export type PollInterval = number | ((snapshot: AppSnapshot | null) => number);
+
+export const PUSH_ACTIVE_POLL_FLOOR_MS = 15_000;
 
 export interface VmSnapshotState {
   snapshot: AppSnapshot | null;
@@ -13,9 +15,10 @@ export interface VmSnapshotState {
 }
 
 /**
- * Sequential adaptive snapshot polling:
+ * Sequential adaptive snapshot polling with Tauri push-channel reconciliation:
+ * - inside Tauri, listens to `ntscvm://snapshot` and reconciles strictly by higher `seq`;
+ * - when `push_active` is true, polling fallback interval floor is 15000ms;
  * - the next poll is scheduled only after the previous one settles (no overlapping requests);
- * - polling interval adapts dynamically via a fixed ms or `(snapshot) => ms` resolver;
  * - polling pauses while `document.hidden` and refreshes immediately when the page is visible again;
  * - unchanged snapshots keep their identity (structural sharing) so the tree does not re-render.
  */
@@ -26,6 +29,7 @@ export function useVmSnapshot(intervalMsOrFn: PollInterval = 3000): VmSnapshotSt
   const inFlightRef = useRef<Promise<void> | null>(null);
   const pendingRef = useRef(false);
   const snapshotRef = useRef<AppSnapshot | null>(null);
+  const maxSeqRef = useRef<number>(-1);
   const intervalRef = useRef<PollInterval>(intervalMsOrFn);
   intervalRef.current = intervalMsOrFn;
 
@@ -34,6 +38,18 @@ export function useVmSnapshot(intervalMsOrFn: PollInterval = 3000): VmSnapshotSt
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  const applySnapshot = useCallback((next: AppSnapshot) => {
+    if (!mountedRef.current) return;
+    if (typeof next.seq === 'number') {
+      if (next.seq <= maxSeqRef.current) return;
+      maxSeqRef.current = next.seq;
+    }
+    const reconciled = reconcileSnapshot(snapshotRef.current, next);
+    snapshotRef.current = reconciled;
+    setSnapshot(reconciled);
+    setError((prev) => (prev === null ? prev : null));
   }, []);
 
   const refresh = useCallback((): Promise<void> => {
@@ -49,12 +65,7 @@ export function useVmSnapshot(intervalMsOrFn: PollInterval = 3000): VmSnapshotSt
         try {
           const next = await ipc.getSnapshot();
           if (!mountedRef.current) return;
-          setSnapshot((prev) => {
-            const reconciled = reconcileSnapshot(prev, next);
-            snapshotRef.current = reconciled;
-            return reconciled;
-          });
-          setError((prev) => (prev === null ? prev : null));
+          applySnapshot(next);
         } catch (err) {
           if (!mountedRef.current) return;
           const msg = err instanceof Error ? err.message : String(err);
@@ -67,7 +78,37 @@ export function useVmSnapshot(intervalMsOrFn: PollInterval = 3000): VmSnapshotSt
     });
     inFlightRef.current = promise;
     return promise;
-  }, []);
+  }, [applySnapshot]);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+
+    void import('@tauri-apps/api/event')
+      .then(({ listen }) =>
+        listen<AppSnapshot>('ntscvm://snapshot', (evt) => {
+          if (!disposed && evt.payload) {
+            applySnapshot(evt.payload);
+          }
+        })
+      )
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Fallback silently to polling if event listener setup fails.
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [applySnapshot]);
 
   const fixedInterval = typeof intervalMsOrFn === 'number' ? intervalMsOrFn : null;
 
@@ -81,7 +122,11 @@ export function useVmSnapshot(intervalMsOrFn: PollInterval = 3000): VmSnapshotSt
         typeof intervalRef.current === 'function'
           ? intervalRef.current(snapshotRef.current)
           : intervalRef.current;
-      return Math.max(250, raw);
+      const base = Math.max(250, raw);
+      if (snapshotRef.current?.push_active) {
+        return Math.max(PUSH_ACTIVE_POLL_FLOOR_MS, base);
+      }
+      return base;
     };
 
     const tick = async () => {

@@ -3,27 +3,49 @@ import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
   ArrowUpCircle,
+  Check,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderOpen,
+  Gauge,
   Globe,
   HardDrive,
   KeyRound,
+  Network,
+  Play,
   RefreshCw,
   RotateCcw,
+  Shield,
+  Square,
   Terminal,
   Trash2,
 } from 'lucide-react';
 import type {
   AppSnapshot,
+  DesktopCredentials,
+  NetworkMode,
   UpdateCheckResult,
   UpdateProgressEvent,
   VmInstance,
+  VmNetworkConfig,
 } from '../lib/types';
 import { isValidPort } from '../lib/encoding';
-import { formatBytes, ipc } from '../lib/ipc';
+import {
+  NETWORK_SUBNET_PRESETS,
+  deriveSubnetGatewayDns,
+  formatBytes,
+  getEffectiveNetwork,
+  ipc,
+  suggestAvailableIpLocal,
+  validateNetworkDraft,
+} from '../lib/ipc';
 import { useSyncedDraft } from '../hooks/useSyncedDraft';
+import { useSafeTimeout } from '../hooks/useSafeTimeout';
+import { useToast } from '../hooks/useToast';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ProvisionLogPanel, type LogLineEntry } from '../components/ProvisionLogPanel';
 import type { PageId } from '../components/Sidebar';
@@ -36,6 +58,7 @@ interface SettingsPageProps {
 
 export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot, onRefresh }) => {
   const { t } = useTranslation();
+  const toast = useToast();
   const { config, runtime, install_drive } = snapshot;
   const activeInstanceId = config.active_instance_id ?? runtime.instance_id ?? 'default';
 
@@ -50,6 +73,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     setDraft: setDownloadUseProxy,
     markSaved: resetDownloadUseProxyDirty,
   } = useSyncedDraft(config.download_use_proxy ?? false);
+  const {
+    draft: fastBoot,
+    setDraft: setFastBoot,
+    markSaved: resetFastBootDirty,
+  } = useSyncedDraft(config.fast_boot ?? true);
+  const {
+    draft: closeToTray,
+    setDraft: setCloseToTray,
+    markSaved: resetCloseToTrayDirty,
+  } = useSyncedDraft(config.close_to_tray ?? true);
+  const {
+    draft: idleReclaim,
+    setDraft: setIdleReclaim,
+    markSaved: resetIdleReclaimDirty,
+  } = useSyncedDraft(config.idle_reclaim ?? true);
 
   const {
     draft: importHostKeys,
@@ -60,6 +98,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     (config.custom_ssh_public_keys ?? []).join('\n')
   );
   const [hostKeys, setHostKeys] = useState<string[]>([]);
+  const [accountCreds, setAccountCreds] = useState<DesktopCredentials | null>(null);
+  const [showRootPass, setShowRootPass] = useState(false);
+  const [copiedRootPass, setCopiedRootPass] = useState(false);
+  const [newRootPass, setNewRootPass] = useState('');
+  const [showNewRootPass, setShowNewRootPass] = useState(false);
+  const { schedule } = useSafeTimeout();
 
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -70,6 +114,29 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
   const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [serialLogOpen, setSerialLogOpen] = useState(false);
   const [serialLogEntries, setSerialLogEntries] = useState<LogLineEntry[]>([]);
+  const [netTargetId, setNetTargetId] = useState<string>(activeInstanceId);
+  const [netDraft, setNetDraft] = useState<VmNetworkConfig>(() => {
+    const inst =
+      (config.instances ?? []).find((i) => i.id === activeInstanceId) ?? config.instances?.[0];
+    return getEffectiveNetwork(inst);
+  });
+  const [netDirty, setNetDirty] = useState(false);
+
+  useEffect(() => {
+    const list = config.instances ?? [];
+    if (list.length === 0) return;
+    if (!list.some((i) => i.id === netTargetId)) {
+      const fallback = list.find((i) => i.id === activeInstanceId) ?? list[0];
+      setNetTargetId(fallback.id);
+      setNetDraft(getEffectiveNetwork(fallback));
+      setNetDirty(false);
+    } else if (!netDirty) {
+      const current = list.find((i) => i.id === netTargetId);
+      if (current) {
+        setNetDraft(getEffectiveNetwork(current));
+      }
+    }
+  }, [config.instances, activeInstanceId, netTargetId, netDirty]);
 
   useEffect(() => {
     resetVcpusDirty();
@@ -77,8 +144,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     resetStorageDirty();
     resetProxyDirty();
     resetDownloadUseProxyDirty();
+    resetFastBootDirty();
+    resetCloseToTrayDirty();
+    resetIdleReclaimDirty();
     resetImportHostDirty();
     resetCustomKeysDirty();
+    setAccountCreds(null);
+    setShowRootPass(false);
+    setCopiedRootPass(false);
+    setNewRootPass('');
     setNotice(null);
     setErrorMsg(null);
   }, [
@@ -88,6 +162,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     resetStorageDirty,
     resetProxyDirty,
     resetDownloadUseProxyDirty,
+    resetFastBootDirty,
+    resetCloseToTrayDirty,
+    resetIdleReclaimDirty,
     resetImportHostDirty,
     resetCustomKeysDirty,
   ]);
@@ -110,7 +187,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     setNotice(null);
     setErrorMsg(null);
     try {
-      await ipc.updateResources(vcpus, memoryMb);
+      await toast.track(
+        t('toast.savingSettings'),
+        () => ipc.updateResources(vcpus, memoryMb),
+        { success: t('settings.computeApplied') }
+      );
       resetVcpusDirty();
       resetMemDirty();
       setNotice(t('settings.computeApplied'));
@@ -139,7 +220,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     setNotice(null);
     setErrorMsg(null);
     try {
-      await ipc.migrateStorage(storageDir.trim());
+      await toast.track(
+        t('toast.migratingStorage'),
+        () => ipc.migrateStorage(storageDir.trim()),
+        { success: t('toast.storageMigrated') }
+      );
       resetStorageDirty();
       setNotice(t('settings.migrateOk'));
       await onRefresh();
@@ -159,7 +244,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
         .split(/\r?\n/)
         .map((l: string) => l.trim())
         .filter((l: string) => l.length > 0 && !l.startsWith('#'));
-      const res = await ipc.updateSshSettings(importHostKeys, lines);
+      const res = await toast.track(
+        t('toast.savingSettings'),
+        () => ipc.updateSshSettings(importHostKeys, lines),
+        { success: t('settings.sshSaved') }
+      );
       setHostKeys(res.host_keys);
       resetImportHostDirty();
       resetCustomKeysDirty();
@@ -172,12 +261,69 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     }
   };
 
+  const ensureAccountCreds = async (): Promise<DesktopCredentials | null> => {
+    if (accountCreds) return accountCreds;
+    try {
+      const creds = await ipc.getDesktopCredentials();
+      setAccountCreds(creds);
+      return creds;
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  };
+
+  const handleToggleRevealRoot = async () => {
+    if (!showRootPass) {
+      const loaded = await ensureAccountCreds();
+      if (!loaded) return;
+    }
+    setShowRootPass((v) => !v);
+  };
+
+  const handleCopyRootPass = async () => {
+    const loaded = await ensureAccountCreds();
+    const val = loaded?.root_password;
+    if (!val) return;
+    await navigator.clipboard?.writeText(val).catch(() => {});
+    setCopiedRootPass(true);
+    schedule(() => setCopiedRootPass(false), 1500);
+  };
+
+  const handleUpdateRootPassword = async () => {
+    setNotice(null);
+    setErrorMsg(null);
+    if (!newRootPass || newRootPass.length > 128 || /[\0\r\n\u0085\u2028\u2029]/.test(newRootPass)) {
+      setErrorMsg(t('settings.rootPasswordInvalid'));
+      return;
+    }
+    setBusy('root-password');
+    try {
+      await toast.track(
+        t('toast.savingSettings'),
+        () => ipc.updateRootPassword(newRootPass),
+        { success: t('settings.rootPasswordUpdated') }
+      );
+      setAccountCreds((prev) => (prev ? { ...prev, root_password: newRootPass } : prev));
+      setNewRootPass('');
+      setNotice(t('settings.rootPasswordUpdated'));
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const handleSwitchMirror = async () => {
     setBusy('mirror');
     setNotice(null);
     setErrorMsg(null);
     try {
-      const res = await ipc.switchAptMirror();
+      const res = await toast.track(
+        t('toast.mirrorProbing'),
+        () => ipc.switchAptMirror(),
+        { success: (r) => `${r.mirror} (${r.latency_ms} ms)` }
+      );
       setNotice(`${res.mirror} (${res.latency_ms} ms)`);
       await onRefresh();
     } catch (e) {
@@ -202,11 +348,53 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     }
     setBusy('proxy');
     try {
-      await ipc.syncHostProxy(portVal);
+      await toast.track(
+        t('toast.savingSettings'),
+        () => ipc.syncHostProxy(portVal),
+        { success: t('settings.proxyApplied') }
+      );
       resetProxyDirty();
       setNotice(t('settings.proxyApplied'));
       await onRefresh();
     } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleTogglePerf = async (
+    nextFastBoot: boolean,
+    nextCloseToTray: boolean,
+    nextIdleReclaim: boolean
+  ) => {
+    const prevFast = fastBoot;
+    const prevTray = closeToTray;
+    const prevIdle = idleReclaim;
+    setNotice(null);
+    setErrorMsg(null);
+    setFastBoot(nextFastBoot);
+    setCloseToTray(nextCloseToTray);
+    setIdleReclaim(nextIdleReclaim);
+    setBusy('performance');
+    try {
+      await toast.track(
+        t('toast.savingSettings'),
+        () => ipc.updatePerformanceSettings(nextFastBoot, nextCloseToTray, nextIdleReclaim),
+        { success: t('settings.perfSaved') }
+      );
+      resetFastBootDirty();
+      resetCloseToTrayDirty();
+      resetIdleReclaimDirty();
+      setNotice(t('settings.perfSaved'));
+      await onRefresh();
+    } catch (e) {
+      setFastBoot(prevFast);
+      setCloseToTray(prevTray);
+      setIdleReclaim(prevIdle);
+      resetFastBootDirty();
+      resetCloseToTrayDirty();
+      resetIdleReclaimDirty();
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
@@ -228,7 +416,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     setDownloadUseProxy(next);
     setBusy('download-proxy');
     try {
-      await ipc.updateDownloadProxy(next, portVal);
+      await toast.track(
+        t('toast.savingSettings'),
+        () => ipc.updateDownloadProxy(next, portVal),
+        { success: t('settings.downloadProxySaved') }
+      );
       resetDownloadUseProxyDirty();
       setNotice(t('settings.downloadProxySaved'));
       await onRefresh();
@@ -245,7 +437,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     setNotice(null);
     setErrorMsg(null);
     try {
-      const res = await ipc.exportDiagnostics();
+      const res = await toast.track(
+        t('settings.exportDiag'),
+        () => ipc.exportDiagnostics(),
+        { success: (r) => t('settings.diagExported', { path: r.zip_path }) }
+      );
       setNotice(t('settings.diagExported', { path: res.zip_path }));
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -259,7 +455,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     setNotice(null);
     setErrorMsg(null);
     try {
-      const res = await ipc.clearDownloadCache();
+      const res = await toast.track(
+        t('settings.cleanCacheBtn'),
+        () => ipc.clearDownloadCache(),
+        {
+          success: (r) =>
+            r.removed_files > 0
+              ? t('settings.cacheCleaned', {
+                  count: r.removed_files,
+                  size: formatBytes(r.freed_bytes),
+                })
+              : t('settings.cacheAlreadyClean'),
+        }
+      );
       setNotice(
         res.removed_files > 0
           ? t('settings.cacheCleaned', {
@@ -345,7 +553,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     setBusy('delete');
     setErrorMsg(null);
     try {
-      await ipc.deleteInstance(deleteTarget.id);
+      await toast.track(
+        t('toast.vmDeleting'),
+        () => ipc.deleteInstance(deleteTarget.id),
+        { success: t('toast.vmDeleted') }
+      );
       setDeleteTarget(null);
       await onRefresh();
     } catch (e) {
@@ -356,13 +568,127 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
   };
 
   const instances = config.instances ?? [];
+  const instanceStates = snapshot.instance_states ?? {};
+  const activeInstance =
+    instances.find((i) => i.id === activeInstanceId) ?? instances[0];
+  const activeGuestUser =
+    activeInstance?.guest_username || accountCreds?.username || 'ntsc';
   const vmRunning = runtime.state === 'Running';
-  const vmBusy =
+  const anyVmActive =
     vmRunning ||
     runtime.state === 'Starting' ||
     runtime.state === 'Stopping' ||
     runtime.state === 'Downloading' ||
-    runtime.state === 'Resetting';
+    runtime.state === 'Resetting' ||
+    Object.values(instanceStates).some(
+      (st) => st === 'Running' || st === 'Starting' || st === 'Stopping'
+    );
+  const vmBusy = anyVmActive;
+  const switchingLocked =
+    runtime.state === 'Downloading' || runtime.state === 'Resetting';
+
+  const netValidationErr = validateNetworkDraft(netDraft, instances, netTargetId);
+  const netTargetInstance =
+    instances.find((i) => i.id === netTargetId) ?? activeInstance;
+  const netTargetState =
+    instanceStates[netTargetId] ??
+    (netTargetId === activeInstanceId ? runtime.state : 'Stopped');
+  const netTargetRunning = netTargetState === 'Running' || netTargetState === 'Starting';
+  const netDerived = deriveSubnetGatewayDns(netDraft.subnet_cidr);
+
+  const selectNetTarget = (id: string) => {
+    setNetTargetId(id);
+    const target = instances.find((i) => i.id === id);
+    setNetDraft(getEffectiveNetwork(target));
+    setNetDirty(false);
+    setNotice(null);
+    setErrorMsg(null);
+  };
+
+  const handleAutoAssignIp = async () => {
+    setErrorMsg(null);
+    try {
+      const freeIp = await ipc.suggestGuestIp(netDraft.subnet_cidr, netTargetId);
+      setNetDraft((prev) => ({ ...prev, guest_ip: freeIp }));
+      setNetDirty(true);
+    } catch {
+      const localIp = suggestAvailableIpLocal(netDraft.subnet_cidr, instances, netTargetId);
+      if (localIp) {
+        setNetDraft((prev) => ({ ...prev, guest_ip: localIp }));
+        setNetDirty(true);
+      } else {
+        setErrorMsg(t('settings.netErrInvalidSubnet'));
+      }
+    }
+  };
+
+  const handleSaveAdvNetwork = async () => {
+    if (!netTargetInstance || netValidationErr) return;
+    setBusy('adv-network');
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      await toast.track(
+        t('toast.savingSettings'),
+        () => ipc.updateInstanceNetwork(netTargetInstance.id, netDraft),
+        { success: t('settings.advNetworkSaved') }
+      );
+      setNetDirty(false);
+      setNotice(t('settings.advNetworkSaved'));
+      await onRefresh();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleToggleInstancePower = async (instId: string, currentlyRunning: boolean) => {
+    setBusy(`power-${instId}`);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      if (currentlyRunning) {
+        await toast.track(
+          t('toast.vmStopping'),
+          () => ipc.stopInstance(instId),
+          { success: t('toast.vmStopped') }
+        );
+      } else {
+        await toast.track(
+          t('toast.vmStarting'),
+          () => ipc.startInstance(instId),
+          { success: t('toast.vmStarted') }
+        );
+      }
+      await onRefresh();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const formatNetError = () => {
+    if (!netValidationErr) return null;
+    switch (netValidationErr.code) {
+      case 'invalid_subnet':
+        return t('settings.netErrInvalidSubnet');
+      case 'invalid_ip':
+        return t('settings.netErrInvalidIp');
+      case 'ip_outside_subnet':
+        return t('settings.netErrOutsideSubnet');
+      case 'ip_reserved':
+        return t('settings.netErrReservedIp');
+      case 'invalid_segment':
+        return t('settings.netErrInvalidSegment');
+      case 'ip_conflict':
+        return t('settings.netErrConflict', {
+          ip: netValidationErr.conflictIp,
+          name: netValidationErr.conflictName,
+        });
+    }
+  };
 
   return (
     <div className="section-gap">
@@ -433,6 +759,72 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
         </div>
       </section>
 
+      {/* Performance */}
+      <section className="card">
+        <div className="row-between" style={{ marginBottom: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Gauge size={16} style={{ color: 'var(--accent-blue)' }} />
+            <h2 className="section-label" style={{ margin: 0 }}>{t('settings.sectionPerformance')}</h2>
+          </div>
+        </div>
+
+        <div className="divider-list">
+          <div className="divider-row">
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>{t('settings.fastBootLabel')}</div>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                {t('settings.fastBootHint')}
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={fastBoot}
+              aria-label={t('settings.fastBootLabel')}
+              className={`switch-btn${fastBoot ? ' on' : ''}`}
+              disabled={busy !== null}
+              onClick={() => void handleTogglePerf(!fastBoot, closeToTray, idleReclaim)}
+            />
+          </div>
+
+          <div className="divider-row">
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>{t('settings.closeToTrayLabel')}</div>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                {t('settings.closeToTrayHint')}
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={closeToTray}
+              aria-label={t('settings.closeToTrayLabel')}
+              className={`switch-btn${closeToTray ? ' on' : ''}`}
+              disabled={busy !== null}
+              onClick={() => void handleTogglePerf(fastBoot, !closeToTray, idleReclaim)}
+            />
+          </div>
+
+          <div className="divider-row">
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div style={{ fontSize: 13, fontWeight: 500 }}>{t('settings.idleReclaimLabel')}</div>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                {t('settings.idleReclaimHint')}
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={idleReclaim}
+              aria-label={t('settings.idleReclaimLabel')}
+              className={`switch-btn${idleReclaim ? ' on' : ''}`}
+              disabled={busy !== null}
+              onClick={() => void handleTogglePerf(fastBoot, closeToTray, !idleReclaim)}
+            />
+          </div>
+        </div>
+      </section>
+
       {/* Storage & Install Drive */}
       <section className="card">
         <div className="row-between" style={{ marginBottom: 12 }}>
@@ -478,7 +870,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
               <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                 {t('settings.exeLocation')}
               </span>
-              <span className="font-mono-code" style={{ fontSize: 12 }}>
+              <span
+                className="font-mono-code"
+                style={{ fontSize: 12, minWidth: 0, overflowWrap: 'anywhere' }}
+              >
                 {install_drive.exe_path}
               </span>
             </div>
@@ -542,6 +937,76 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
 
         <div className="divider-list">
           <div className="divider-row">
+            <span style={{ fontSize: 13 }}>{t('settings.guestUsernameLabel')}</span>
+            <span className="font-mono-code" style={{ fontSize: 12 }}>
+              {activeGuestUser}
+            </span>
+          </div>
+
+          <div className="divider-row">
+            <span style={{ fontSize: 13 }}>{t('settings.rootPasswordLabel')}</span>
+            <div className="btn-group">
+              <span className="font-mono-code" style={{ fontSize: 12 }}>
+                {showRootPass && accountCreds?.root_password
+                  ? accountCreds.root_password
+                  : '••••••••'}
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy !== null}
+                aria-label={showRootPass ? t('settings.hidePassword') : t('settings.revealPassword')}
+                onClick={() => void handleToggleRevealRoot()}
+              >
+                {showRootPass ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy !== null}
+                onClick={() => void handleCopyRootPass()}
+              >
+                {copiedRootPass ? <Check size={13} /> : <Copy size={13} />}
+                <span>{copiedRootPass ? t('wizard.copied') : t('settings.copyPassword')}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="divider-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+            <label className="field-label" htmlFor="set-new-root-pass" style={{ marginBottom: 0 }}>
+              {t('settings.newRootPasswordLabel')}
+            </label>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <input
+                id="set-new-root-pass"
+                type={showNewRootPass ? 'text' : 'password'}
+                autoComplete="new-password"
+                className="field-input font-mono-code"
+                style={{ flex: 1, minWidth: 200 }}
+                value={newRootPass}
+                onChange={(e) => setNewRootPass(e.target.value)}
+                placeholder={t('settings.newRootPasswordPlaceholder')}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                aria-label={showNewRootPass ? t('settings.hideNewPassword') : t('settings.revealNewPassword')}
+                onClick={() => setShowNewRootPass((v) => !v)}
+              >
+                {showNewRootPass ? <EyeOff size={14} /> : <Eye size={14} />}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy !== null || !newRootPass}
+                onClick={() => void handleUpdateRootPassword()}
+              >
+                <span>{t('settings.updateRootPasswordBtn')}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="divider-row">
             <span style={{ fontSize: 13 }}>{t('settings.importHostKeysLabel')}</span>
             <button
               type="button"
@@ -585,6 +1050,330 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
               placeholder="ssh-ed25519 AAAA... user@host"
             />
           </div>
+        </div>
+      </section>
+
+      {/* Advanced Network Options (VMware-style per-VM mode, IP occupation & multi-VM concurrency) */}
+      <section className="card">
+        <div className="row-between" style={{ marginBottom: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Network size={16} style={{ color: 'var(--accent-blue)' }} />
+            <h2 className="section-label" style={{ margin: 0 }}>
+              {t('settings.sectionAdvNetwork')}
+            </h2>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={busy !== null || !netTargetInstance || Boolean(netValidationErr)}
+            onClick={() => void handleSaveAdvNetwork()}
+          >
+            {t('settings.saveAdvNetworkBtn')}
+          </button>
+        </div>
+
+        <div className="section-gap" style={{ gap: 14 }}>
+          {instances.length > 0 && (
+            <div>
+              <label className="field-label" htmlFor="set-adv-net-vm">
+                {t('settings.advNetworkTargetVm')}
+              </label>
+              <select
+                id="set-adv-net-vm"
+                className="field-input"
+                value={netTargetId}
+                onChange={(e) => selectNetTarget(e.target.value)}
+              >
+                {instances.map((inst) => {
+                  const st =
+                    instanceStates[inst.id] ??
+                    (inst.id === activeInstanceId ? runtime.state : 'Stopped');
+                  const eff = getEffectiveNetwork(inst);
+                  return (
+                    <option key={inst.id} value={inst.id}>
+                      {inst.name} · {t(`distro.${inst.distro}`, { defaultValue: inst.distro })} ·{' '}
+                      {t(`status.${st}`)} · {eff.guest_ip}
+                    </option>
+                  );
+                })}
+              </select>
+              {netTargetRunning && (
+                <div className="net-derived-meta">{t('settings.advNetworkRunningHint')}</div>
+              )}
+            </div>
+          )}
+
+          <div className="net-mode-grid" role="radiogroup" aria-label={t('settings.sectionAdvNetwork')}>
+            {(
+              [
+                {
+                  mode: 'nat' as NetworkMode,
+                  title: t('settings.netModeNatTitle'),
+                  desc: t('settings.netModeNatDesc'),
+                  icon: Globe,
+                },
+                {
+                  mode: 'sandbox' as NetworkMode,
+                  title: t('settings.netModeSandboxTitle'),
+                  desc: t('settings.netModeSandboxDesc'),
+                  icon: Shield,
+                },
+                {
+                  mode: 'custom_lan' as NetworkMode,
+                  title: t('settings.netModeLanTitle'),
+                  desc: t('settings.netModeLanDesc'),
+                  icon: Network,
+                },
+              ] as const
+            ).map((opt) => {
+              const Icon = opt.icon;
+              const selected = netDraft.mode === opt.mode;
+              return (
+                <button
+                  key={opt.mode}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  className={`net-mode-card${selected ? ' selected' : ''}`}
+                  onClick={() => {
+                    setNetDraft((prev) => {
+                      if (opt.mode === 'custom_lan' && prev.subnet_cidr === '10.0.2.0/24') {
+                        const suggested =
+                          suggestAvailableIpLocal('10.20.0.0/24', instances, netTargetId) ??
+                          '10.20.0.10';
+                        return {
+                          ...prev,
+                          mode: opt.mode,
+                          subnet_cidr: '10.20.0.0/24',
+                          guest_ip: suggested,
+                        };
+                      }
+                      return { ...prev, mode: opt.mode };
+                    });
+                    setNetDirty(true);
+                  }}
+                >
+                  <span className="net-mode-title">
+                    <Icon size={14} style={{ color: selected ? 'var(--accent-blue)' : 'var(--text-secondary)' }} />
+                    <span>{opt.title}</span>
+                  </span>
+                  <span className="net-mode-desc">{opt.desc}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="two-col">
+            <div>
+              <label className="field-label" htmlFor="set-adv-net-subnet">
+                {t('settings.netSubnetLabel')}
+              </label>
+              <input
+                id="set-adv-net-subnet"
+                type="text"
+                className="field-input font-mono-code"
+                value={netDraft.subnet_cidr}
+                onChange={(e) => {
+                  setNetDraft((prev) => ({ ...prev, subnet_cidr: e.target.value }));
+                  setNetDirty(true);
+                }}
+                placeholder="10.0.2.0/24"
+              />
+              <div className="net-preset-row">
+                {NETWORK_SUBNET_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={`pkg-chip font-mono-code${
+                      netDraft.subnet_cidr.trim() === preset ? ' selected' : ''
+                    }`}
+                    onClick={() => {
+                      const nextIp =
+                        suggestAvailableIpLocal(preset, instances, netTargetId) ??
+                        preset.replace('.0/24', '.10');
+                      setNetDraft((prev) => ({
+                        ...prev,
+                        subnet_cidr: preset,
+                        guest_ip: nextIp,
+                      }));
+                      setNetDirty(true);
+                    }}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="field-label" htmlFor="set-adv-net-ip">
+                {t('settings.netGuestIpLabel')}
+              </label>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  id="set-adv-net-ip"
+                  type="text"
+                  className="field-input font-mono-code"
+                  style={{ flex: 1, minWidth: 140 }}
+                  value={netDraft.guest_ip}
+                  onChange={(e) => {
+                    setNetDraft((prev) => ({ ...prev, guest_ip: e.target.value }));
+                    setNetDirty(true);
+                  }}
+                  placeholder="10.0.2.15"
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={busy !== null}
+                  onClick={() => void handleAutoAssignIp()}
+                >
+                  {t('settings.netAutoIpBtn')}
+                </button>
+              </div>
+              <div className="net-derived-meta font-mono-code">
+                {netDraft.mode === 'custom_lan'
+                  ? t('settings.netDerivedLan')
+                  : netDerived
+                  ? t('settings.netDerivedSlirp', { gw: netDerived.gateway, dns: netDerived.dns })
+                  : ''}
+              </div>
+            </div>
+          </div>
+
+          {netDraft.mode === 'custom_lan' && (
+            <div className="divider-list">
+              <div className="divider-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}>
+                <label className="field-label" htmlFor="set-adv-net-segment" style={{ marginBottom: 0 }}>
+                  {t('settings.netLanSegmentLabel')}
+                </label>
+                <input
+                  id="set-adv-net-segment"
+                  type="text"
+                  className="field-input font-mono-code"
+                  value={netDraft.lan_segment}
+                  onChange={(e) => {
+                    setNetDraft((prev) => ({ ...prev, lan_segment: e.target.value }));
+                    setNetDirty(true);
+                  }}
+                  placeholder={t('settings.netLanSegmentPlaceholder')}
+                />
+              </div>
+              <div className="divider-row">
+                <span style={{ fontSize: 13 }}>{t('settings.netAllowInternetLabel')}</span>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={netDraft.allow_internet}
+                  aria-label={t('settings.netAllowInternetLabel')}
+                  className={`switch-btn${netDraft.allow_internet ? ' on' : ''}`}
+                  onClick={() => {
+                    setNetDraft((prev) => ({ ...prev, allow_internet: !prev.allow_internet }));
+                    setNetDirty(true);
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {netValidationErr && (
+            <div className="notice-banner warn" role="alert">
+              {formatNetError()}
+            </div>
+          )}
+
+          {instances.length > 0 && (
+            <div>
+              <div className="field-label" style={{ marginBottom: 6 }}>
+                {t('settings.netTableTitle')}
+              </div>
+              <div className="net-table-wrap">
+                <div className="table-scroll">
+                  <table className="clean-table">
+                    <thead>
+                      <tr>
+                        <th>{t('settings.netColVm')}</th>
+                        <th>{t('settings.netColMode')}</th>
+                        <th>{t('settings.netColIp')}</th>
+                        <th>{t('settings.netColState')}</th>
+                        <th>{t('settings.netColAction')}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {instances.map((inst) => {
+                        const eff = getEffectiveNetwork(inst);
+                        const st =
+                          instanceStates[inst.id] ??
+                          (inst.id === activeInstanceId ? runtime.state : 'Stopped');
+                        const isInstRunning = st === 'Running';
+                        const isInstBusy = st === 'Starting' || st === 'Stopping';
+                        const modeTag =
+                          eff.mode === 'sandbox'
+                            ? t('settings.netModeSandboxShort')
+                            : eff.mode === 'custom_lan'
+                            ? `${t('settings.netModeLanShort')} · ${eff.lan_segment}`
+                            : t('settings.netModeNatShort');
+                        return (
+                          <tr key={inst.id}>
+                            <td>
+                              <button
+                                type="button"
+                                className="link-btn"
+                                onClick={() => selectNetTarget(inst.id)}
+                              >
+                                {inst.name}
+                              </button>
+                            </td>
+                            <td>
+                              <span
+                                className={`tag-subtle${eff.mode === 'sandbox' ? ' tag-warn' : ''}`}
+                              >
+                                {modeTag}
+                              </span>
+                              {eff.mode === 'custom_lan' && (
+                                <span className="tag-subtle" style={{ marginLeft: 6 }}>
+                                  {eff.allow_internet
+                                    ? t('settings.netAllowInternetBadge')
+                                    : t('settings.netIsolatedBadge')}
+                                </span>
+                              )}
+                            </td>
+                            <td className="font-mono-code" style={{ fontSize: 12 }}>
+                              {eff.guest_ip} ({eff.subnet_cidr})
+                            </td>
+                            <td>
+                              <span
+                                className={`tag-subtle${
+                                  isInstRunning ? ' tag-ok' : isInstBusy ? ' tag-warn' : ''
+                                }`}
+                              >
+                                {t(`status.${st}`)}
+                              </span>
+                            </td>
+                            <td>
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={busy !== null || isInstBusy}
+                                onClick={() => void handleToggleInstancePower(inst.id, isInstRunning)}
+                              >
+                                {isInstRunning ? <Square size={12} /> : <Play size={12} />}
+                                <span>
+                                  {isInstRunning
+                                    ? t('settings.netStopBtn')
+                                    : t('settings.netStartBtn')}
+                                </span>
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </section>
 
@@ -874,7 +1663,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={vmBusy || busy !== null}
+                        disabled={switchingLocked || busy !== null}
                         onClick={() => {
                           setBusy('switch');
                           void ipc
@@ -890,7 +1679,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
                     <button
                       type="button"
                       className="btn btn-danger-outline btn-sm"
-                      disabled={instances.length <= 1 || (isActive && vmBusy) || busy !== null}
+                      disabled={
+                        instances.length <= 1 ||
+                        (instanceStates[inst.id] === 'Running' ||
+                          instanceStates[inst.id] === 'Starting' ||
+                          (isActive && vmBusy)) ||
+                        busy !== null
+                      }
                       onClick={() => setDeleteTarget(inst)}
                       aria-label={`${t('instance.deleteBtn')} ${inst.name}`}
                     >
@@ -916,10 +1711,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
         onConfirm={() => {
           setFactoryConfirmOpen(false);
           setBusy('factory');
-          void ipc
-            .factoryReset()
+          void toast
+            .track(
+              t('toast.factoryResetting'),
+              () => ipc.factoryReset(),
+              { success: t('toast.factoryResetDone') }
+            )
             .then(() => onRefresh())
-            .catch((e) => setErrorMsg(String(e)))
+            .catch((e) => setErrorMsg(e instanceof Error ? e.message : String(e)))
             .finally(() => setBusy(null));
         }}
       />

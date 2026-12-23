@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 
 #[derive(Parser)]
-#[command(name = "xtask", about = "NtscVM-Cage developer automation tasks")]
+#[command(name = "xtask", about = "Tinsley-VM developer automation tasks")]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -55,7 +55,7 @@ enum Commands {
         #[arg(long, default_value_t = true)]
         check_only: bool,
     },
-    /// Stage and package NtscVM-Cage as an MSIX app package using Windows SDK makeappx.exe
+    /// Stage and package Tinsley-VM as an MSIX app package using Windows SDK makeappx.exe
     PackageMsix {
         /// MSIX Package Identity Name
         #[arg(long, default_value = "NtscVM.Cage")]
@@ -64,13 +64,13 @@ enum Commands {
         #[arg(long, default_value = "CN=NtscVM-Dev")]
         publisher: String,
         /// Display name shown in Start Menu / Store
-        #[arg(long, default_value = "NtscVM-Cage")]
+        #[arg(long, default_value = "Tinsley-VM")]
         display_name: String,
         /// Publisher display name
-        #[arg(long, default_value = "NtscVM")]
+        #[arg(long, default_value = "Tinsley-VM")]
         publisher_display_name: String,
-        /// 4-part MSIX version (e.g. 0.2.0.0)
-        #[arg(long, default_value = "0.2.0.0")]
+        /// 4-part MSIX version (e.g. 0.3.0.0)
+        #[arg(long, default_value = "0.3.0.0")]
         version: String,
         /// Optional PFX certificate path for signtool.exe
         #[arg(long)]
@@ -87,8 +87,8 @@ enum Commands {
     },
     /// Stage and package a self-contained portable zip distribution
     PackagePortable {
-        /// Portable version tag (e.g. 0.2.0)
-        #[arg(long, default_value = "0.2.0")]
+        /// Portable version tag (e.g. 0.3.0)
+        #[arg(long, default_value = "0.3.0")]
         version: String,
     },
     /// Package verified runtime/qemu/ into target/bundle/qemu-windows-amd64-<ver>.zip and print SHA-256
@@ -1024,7 +1024,7 @@ fn cmd_bundle(root: &Path, check_only: bool) -> Result<()> {
     let runtime_dir = root.join("runtime").join("qemu");
     let runtime_manifest = runtime_dir.join("runtime-manifest.json");
 
-    println!("Checking NtscVM-Cage packaging readiness...");
+    println!("Checking Tinsley-VM packaging readiness...");
     println!(
         "  dependencies.json: OK (qemuRuntime v{})",
         deps.qemu_runtime.version
@@ -1207,6 +1207,7 @@ fn cmd_package_msix(
         .join("target")
         .join("release");
     let gui_src = [
+        tauri_release.join("Tinsley-VM.exe"),
         tauri_release.join("NtscVM-Cage.exe"),
         tauri_release.join("ntscvm-cage-tauri.exe"),
         tauri_release.join("ntscvm-cage.exe"),
@@ -1219,7 +1220,7 @@ fn cmd_package_msix(
             tauri_release.display()
         )
     })?;
-    fs::copy(&gui_src, staging.join("NtscVM-Cage.exe"))?;
+    fs::copy(&gui_src, staging.join("Tinsley-VM.exe"))?;
 
     // 2. CLI executable
     let cli_src = root.join("target").join("release").join("ntscvm.exe");
@@ -1286,7 +1287,7 @@ fn cmd_package_msix(
     let out_dir = root.join("target").join("bundle").join("msix");
     fs::create_dir_all(&out_dir)?;
     let short_ver = version.strip_suffix(".0").unwrap_or(version);
-    let msix_path = out_dir.join(format!("NtscVM-Cage_{short_ver}_x64.msix"));
+    let msix_path = out_dir.join(format!("Tinsley-VM_{short_ver}_x64.msix"));
 
     println!("Packing MSIX via {}...", makeappx.display());
     let pack_status = Command::new(&makeappx)
@@ -1322,8 +1323,8 @@ fn cmd_package_msix(
             let cer_out = out_dir.join("ntscvm-dev.cer");
             const PS_SCRIPT: &str = "\
                 $pub = $env:NTSCVM_CERT_PUB; $cer = $env:NTSCVM_CERT_OUT; \
-                $c = Get-ChildItem 'Cert:\\CurrentUser\\My' | Where-Object { $_.Subject -eq $pub -and $_.FriendlyName -eq 'NtscVM-Cage Dev' } | Select-Object -First 1; \
-                if (-not $c) { $c = New-SelfSignedCertificate -Type Custom -Subject $pub -KeyUsage DigitalSignature -FriendlyName 'NtscVM-Cage Dev' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}') }; \
+                $c = Get-ChildItem 'Cert:\\CurrentUser\\My' | Where-Object { $_.Subject -eq $pub -and $_.FriendlyName -eq 'Tinsley-VM Dev' } | Select-Object -First 1; \
+                if (-not $c) { $c = New-SelfSignedCertificate -Type Custom -Subject $pub -KeyUsage DigitalSignature -FriendlyName 'Tinsley-VM Dev' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}') }; \
                 Export-Certificate -Cert $c -FilePath $cer -Force | Out-Null; \
                 $c.Thumbprint";
             let ps_out = Command::new("powershell")
@@ -1371,6 +1372,7 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
         .join("target")
         .join("release");
     let gui_src = [
+        tauri_release.join("Tinsley-VM.exe"),
         tauri_release.join("NtscVM-Cage.exe"),
         tauri_release.join("ntscvm-cage-tauri.exe"),
         tauri_release.join("ntscvm-cage.exe"),
@@ -1383,7 +1385,7 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
             tauri_release.display()
         )
     })?;
-    fs::copy(&gui_src, staging.join("NtscVM-Cage.exe"))?;
+    fs::copy(&gui_src, staging.join("Tinsley-VM.exe"))?;
 
     let cli_src = root.join("target").join("release").join("ntscvm.exe");
     if !cli_src.is_file() {
@@ -1418,14 +1420,14 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
         fs::copy(&src, staging.join(file))?;
     }
 
-    let launcher = "@echo off\r\nsetlocal\r\nset \"NTSCVM_DATA_DIR=%~dp0data\"\r\nif not exist \"%NTSCVM_DATA_DIR%\" mkdir \"%NTSCVM_DATA_DIR%\"\r\nstart \"\" \"%~dp0NtscVM-Cage.exe\" %*\r\n";
+    let launcher = "@echo off\r\nsetlocal\r\nset \"NTSCVM_DATA_DIR=%~dp0data\"\r\nif not exist \"%NTSCVM_DATA_DIR%\" mkdir \"%NTSCVM_DATA_DIR%\"\r\nstart \"\" \"%~dp0Tinsley-VM.exe\" %*\r\n";
     fs::write(staging.join("Launch-Portable-LocalData.cmd"), launcher)?;
 
     let zip_path = root
         .join("target")
         .join("bundle")
         .join("portable")
-        .join(format!("NtscVM-Cage_v{version}_x64-portable.zip"));
+        .join(format!("Tinsley-VM_v{version}_x64-portable.zip"));
     zip_dir_recursive(&staging, &zip_path)?;
 
     let size = fs::metadata(&zip_path)?.len();

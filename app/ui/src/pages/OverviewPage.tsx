@@ -2,17 +2,18 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
-  Cpu,
   FolderOpen,
-  HardDrive,
+  Globe,
+  Loader2,
   Monitor,
+  Network,
   Play,
   RefreshCw,
   Rocket,
   RotateCcw,
+  Shield,
   Square,
   Terminal,
-  Zap,
 } from 'lucide-react';
 import type {
   AppSnapshot,
@@ -20,10 +21,13 @@ import type {
   RemediationAction,
   RemediationActionKind,
 } from '../lib/types';
-import { formatBytes, formatUptime, ipc } from '../lib/ipc';
+import { formatBytes, ipc } from '../lib/ipc';
 import type { TelemetrySample } from '../hooks/useTelemetryHistory';
-import { Sparkline } from '../components/Sparkline';
+import type { DeployQueueController, DeployQueueItem } from '../hooks/useDeployQueue';
+import { useToast } from '../hooks/useToast';
 import { HostFootprintCard } from '../components/HostFootprintCard';
+import { DeployQueuePanel } from '../components/DeployQueuePanel';
+import { InstanceManagerCard } from '../components/InstanceManagerCard';
 import { NetworkMap } from '../components/NetworkMap';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { DiagnosisCard } from '../components/DiagnosisCard';
@@ -32,14 +36,20 @@ import type { PageId } from '../components/Sidebar';
 interface OverviewPageProps {
   snapshot: AppSnapshot;
   telemetrySamples: TelemetrySample[];
+  deployQueue?: DeployQueueController;
+  onSwitchInstance?: (id: string) => Promise<void>;
   onRefresh: () => Promise<void>;
   onNavigate: (page: PageId) => void;
 }
 
 export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
-  ({ snapshot, telemetrySamples, onRefresh, onNavigate }) => {
+  ({ snapshot, telemetrySamples, deployQueue, onSwitchInstance, onRefresh, onNavigate }) => {
     const { t } = useTranslation();
-    const { config, runtime, health, host, install_drive } = snapshot;
+    const toast = useToast();
+    const { config, runtime, health, host, install_drive, balloon } = snapshot;
+    const instances = config.instances ?? [];
+    const instanceStates = snapshot.instance_states ?? {};
+    const activeInstanceId = config.active_instance_id ?? instances[0]?.id ?? 'default';
 
     const [busyAction, setBusyAction] = useState<string | null>(null);
     const [actionError, setActionError] = useState<string | null>(null);
@@ -91,14 +101,26 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
     const rxHistory = useMemo(() => telemetrySamples.map((s) => s.rxBps), [telemetrySamples]);
     const txHistory = useMemo(() => telemetrySamples.map((s) => s.txBps), [telemetrySamples]);
 
-    const runAction = async (key: string, fn: () => Promise<unknown>) => {
+    const runAction = async (
+      key: string,
+      fn: () => Promise<unknown>,
+      feedback?: { pending: string; success: string }
+    ) => {
       setBusyAction(key);
       setActionError(null);
       try {
-        await fn();
+        if (feedback) {
+          await toast.track(feedback.pending, fn, { success: feedback.success });
+        } else {
+          await fn();
+        }
         await onRefresh();
       } catch (e) {
-        setActionError(e instanceof Error ? e.message : String(e));
+        const msg = e instanceof Error ? e.message : String(e);
+        setActionError(msg);
+        if (!feedback) {
+          toast.error(t('toast.actionFailed', { msg }));
+        }
       } finally {
         setBusyAction(null);
       }
@@ -106,9 +128,15 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
 
     const handleToggleCapture = () => {
       if (health?.capture_active) {
-        void runAction('capture', () => ipc.stopCapture());
+        void runAction('capture', () => ipc.stopCapture(), {
+          pending: t('toast.captureStopping'),
+          success: t('toast.captureStopped'),
+        });
       } else {
-        void runAction('capture', () => ipc.startCapture());
+        void runAction('capture', () => ipc.startCapture(), {
+          pending: t('toast.captureStarting'),
+          success: t('toast.captureStarted'),
+        });
       }
     };
 
@@ -117,7 +145,10 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
       void ipc.openFolder(install_drive.exe_path).catch((e) => setActionError(String(e)));
     };
 
-    const handleRemediationAction = async (act: RemediationAction) => {
+    const handleRemediationAction = async (
+      act: RemediationAction,
+      retryJob?: DeployQueueItem
+    ) => {
       setRemediationBusy(act.kind);
       setRemediationFeedback(null);
       try {
@@ -172,7 +203,11 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
             break;
           }
           case 'retry_deploy':
-            await runAction('start', () => ipc.startVm());
+            if (retryJob && deployQueue) {
+              deployQueue.retryJob(retryJob.id);
+            } else {
+              await runAction('start', () => ipc.startVm());
+            }
             break;
         }
       } catch (e) {
@@ -306,7 +341,48 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
                   <span className="font-mono-code">SSH 127.0.0.1:{runtime.ssh_port}</span>
                 </>
               )}
+              {(() => {
+                const mode = (running ? runtime.network_mode : undefined) ?? activeInstance?.network?.mode ?? 'nat';
+                const ip =
+                  mode === 'custom_lan'
+                    ? (running ? runtime.lan_ip : undefined) || activeInstance?.network?.guest_ip || '10.20.0.10'
+                    : (running ? runtime.guest_ip : undefined) || activeInstance?.network?.guest_ip || '10.0.2.15';
+                const badgeCls =
+                  mode === 'sandbox'
+                    ? 'net-mode-badge net-mode-sandbox'
+                    : mode === 'custom_lan'
+                    ? 'net-mode-badge net-mode-lan'
+                    : 'net-mode-badge net-mode-nat';
+                const NetIcon = mode === 'sandbox' ? Shield : mode === 'custom_lan' ? Network : Globe;
+                const modeLabel =
+                  mode === 'sandbox'
+                    ? t('settings.netModeSandboxBadge')
+                    : mode === 'custom_lan'
+                    ? `${t('settings.netModeLanBadge')} (${activeInstance?.network?.lan_segment || 'lab-net-1'})`
+                    : t('settings.netModeNatBadge');
+                return (
+                  <>
+                    <span> &middot; </span>
+                    <span className={badgeCls}>
+                      <NetIcon size={12} />
+                      <span>{modeLabel}</span>
+                      <span className="mono net-mode-ip">{ip}</span>
+                    </span>
+                  </>
+                );
+              })()}
             </div>
+            {running && typeof runtime.boot_ms === 'number' && (
+              <div className="hero-boot-meta">
+                {t('overview.bootMeta', {
+                  secs: (runtime.boot_ms / 1000).toFixed(1),
+                  mode:
+                    runtime.boot_mode === 'direct'
+                      ? t('overview.bootDirect')
+                      : t('overview.bootFirmware'),
+                })}
+              </div>
+            )}
           </div>
 
           <div className="btn-group">
@@ -324,10 +400,23 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
                 type="button"
                 className="btn btn-primary"
                 disabled={transition || busyAction !== null}
-                onClick={() => runAction('start', () => ipc.startVm())}
+                onClick={() =>
+                  runAction('start', () => ipc.startVm(), {
+                    pending: t('toast.vmStarting'),
+                    success: t('toast.vmStarted'),
+                  })
+                }
               >
-                <Play size={15} />
-                <span>{t('overview.start')}</span>
+                {busyAction === 'start' || runtime.state === 'Starting' ? (
+                  <Loader2 size={15} className="spin-icon" />
+                ) : (
+                  <Play size={15} />
+                )}
+                <span>
+                  {busyAction === 'start' || runtime.state === 'Starting'
+                    ? t('status.Starting')
+                    : t('overview.start')}
+                </span>
               </button>
             ) : (
               <>
@@ -335,19 +424,39 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
                   type="button"
                   className="btn"
                   disabled={transition || busyAction !== null}
-                  onClick={() => runAction('stop', () => ipc.stopVm())}
+                  onClick={() =>
+                    runAction('stop', () => ipc.stopVm(), {
+                      pending: t('toast.vmStopping'),
+                      success: t('toast.vmStopped'),
+                    })
+                  }
                 >
-                  <Square size={14} />
-                  <span>{t('overview.stop')}</span>
+                  {busyAction === 'stop' || runtime.state === 'Stopping' ? (
+                    <Loader2 size={14} className="spin-icon" />
+                  ) : (
+                    <Square size={14} />
+                  )}
+                  <span>
+                    {busyAction === 'stop' || runtime.state === 'Stopping'
+                      ? t('status.Stopping')
+                      : t('overview.stop')}
+                  </span>
                 </button>
                 <button
                   type="button"
                   className="btn"
                   disabled={transition || busyAction !== null}
-                  onClick={() => runAction('restart', () => ipc.restartVm())}
+                  onClick={() =>
+                    runAction('restart', () => ipc.restartVm(), {
+                      pending: t('toast.vmRestarting'),
+                      success: t('toast.vmRestarted'),
+                    })
+                  }
                 >
-                  <RefreshCw size={14} />
-                  <span>{t('overview.restart')}</span>
+                  <RefreshCw size={14} className={busyAction === 'restart' ? 'spin-icon' : undefined} />
+                  <span>
+                    {busyAction === 'restart' ? t('toast.vmRestarting') : t('overview.restart')}
+                  </span>
                 </button>
               </>
             )}
@@ -366,61 +475,84 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
           </div>
         </section>
 
-        <div className="metrics-grid">
-          <div className="card metric-card">
-            <div className="metric-top">
-              <span>{t('overview.cpu')}</span>
-              <Cpu size={14} />
-            </div>
-            <div className="metric-value">
-              {running && health ? `${health.cpu_percent.toFixed(1)}%` : '--'}
-            </div>
-            {running && <Sparkline values={cpuHistory} maxVal={100} color="var(--accent-blue)" />}
-          </div>
+        {deployQueue && deployQueue.jobs.length > 0 && (
+          <DeployQueuePanel
+            jobs={deployQueue.jobs}
+            nowMs={deployQueue.nowMs}
+            defaultExpandLogs={false}
+            remediationBusy={remediationBusy}
+            remediationFeedback={remediationFeedback}
+            onCancel={deployQueue.cancelJob}
+            onRetry={deployQueue.retryJob}
+            onRemove={deployQueue.removeJob}
+            onClearFinished={deployQueue.clearFinished}
+            onDismissDiagnosis={deployQueue.dismissDiagnosis}
+            onSwitchToInstance={(id) => {
+              if (onSwitchInstance) {
+                void onSwitchInstance(id);
+              } else {
+                void runAction(`switch-${id}`, () => ipc.switchInstance(id));
+              }
+            }}
+            onRemediationAction={(act, job) => void handleRemediationAction(act, job)}
+          />
+        )}
 
-          <div className="card metric-card">
-            <div className="metric-top">
-              <span>{t('overview.memory')}</span>
-              <Zap size={14} />
-            </div>
-            <div className="metric-value compact">
-              {running && health
-                ? `${health.ram_used_mb} / ${health.ram_total_mb} MB`
-                : `${config.memory_mb} MB`}
-            </div>
-            {running && (
-              <Sparkline
-                values={ramHistory}
-                maxVal={health?.ram_total_mb ?? config.memory_mb}
-                color="var(--status-ok)"
-              />
-            )}
-          </div>
+        <HostFootprintCard
+          host={host}
+          running={running}
+          health={health}
+          balloon={balloon}
+          memoryMb={config.memory_mb}
+          accel={runtime.accel}
+          bootMode={runtime.boot_mode}
+          cpuHistory={cpuHistory}
+          ramHistory={ramHistory}
+        />
 
-          <div className="card metric-card">
-            <div className="metric-top">
-              <span>{t('overview.disk')}</span>
-              <HardDrive size={14} />
-            </div>
-            <div className="metric-value compact">
-              {running && health
-                ? `${health.disk_used_gb.toFixed(1)} / ${health.disk_total_gb.toFixed(0)} GB`
-                : '--'}
-            </div>
-          </div>
-
-          <div className="card metric-card">
-            <div className="metric-top">
-              <span>{t('overview.uptime')}</span>
-              <RefreshCw size={14} />
-            </div>
-            <div className="metric-value compact">
-              {running && health ? formatUptime(health.uptime_secs) : '--'}
-            </div>
-          </div>
-        </div>
-
-        {host && <HostFootprintCard host={host} />}
+        <InstanceManagerCard
+          instances={instances}
+          activeInstanceId={activeInstanceId}
+          instanceStates={instanceStates}
+          runtime={runtime}
+          onSwitchInstance={async (id) => {
+            if (onSwitchInstance) {
+              await onSwitchInstance(id);
+            } else {
+              await runAction(`switch-${id}`, () => ipc.switchInstance(id));
+            }
+          }}
+          onStartInstance={async (id) => {
+            await runAction(`start-${id}`, () => ipc.startInstance(id), {
+              pending: t('toast.vmStarting'),
+              success: t('toast.vmStarted'),
+            });
+          }}
+          onStopInstance={async (id) => {
+            await runAction(`stop-${id}`, () => ipc.stopInstance(id), {
+              pending: t('toast.vmStopping'),
+              success: t('toast.vmStopped'),
+            });
+          }}
+          onDeleteInstance={async (id) => {
+            await runAction(`delete-${id}`, () => ipc.deleteInstance(id), {
+              pending: t('toast.vmDeleting'),
+              success: t('toast.vmDeleted'),
+            });
+          }}
+          onOpenTerminal={async (id) => {
+            if (id !== activeInstanceId) {
+              if (onSwitchInstance) {
+                await onSwitchInstance(id);
+              } else {
+                await ipc.switchInstance(id);
+                await onRefresh();
+              }
+            }
+            onNavigate('terminal');
+          }}
+          onNewInstance={() => onNavigate('wizard')}
+        />
 
         <NetworkMap
           running={running}
@@ -429,6 +561,8 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
           rxHistory={rxHistory}
           txHistory={txHistory}
           captureBusy={busyAction === 'capture'}
+          network={activeInstance?.network}
+          runtime={runtime}
           onToggleCapture={handleToggleCapture}
           onNavigatePorts={() => onNavigate('ports')}
         />
@@ -477,7 +611,10 @@ export const OverviewPage: React.FC<OverviewPageProps> = React.memo(
           onCancel={() => setResetConfirmOpen(false)}
           onConfirm={() => {
             setResetConfirmOpen(false);
-            void runAction('reset', () => ipc.resetSystem());
+            void runAction('reset', () => ipc.resetSystem(), {
+              pending: t('toast.vmResetting'),
+              success: t('toast.vmResetDone'),
+            });
           }}
         />
       </div>

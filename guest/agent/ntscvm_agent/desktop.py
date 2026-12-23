@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from .config import RuntimeConfig
-from .files import chown_ntsc
-from .pty_shim import get_ntsc_identity
+from .files import chown_guest
+from .pty_shim import get_guest_identity
 
 CommandRunner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
 PortProbe = Callable[[int], Awaitable[bool]]
@@ -235,7 +235,8 @@ class DesktopManager:
         self._spawn_websockify = spawn_websockify
         self._config = config
         self._vnc_password = vnc_password if vnc_password is not None else (config.vnc_password if config else None)
-        self._home_root = home_root or (config.home_root if config else Path("/home/ntsc"))
+        self._username = config.guest_username if config else "ntsc"
+        self._home_root = home_root or (config.home_root if config else Path("/home") / self._username)
         self.state = DesktopState()
         self._websockify_proc: asyncio.subprocess.Process | None = None
         self._xvnc_proc: asyncio.subprocess.Process | None = None
@@ -378,7 +379,7 @@ class DesktopManager:
         vnc_passwd_path.write_bytes(out)
         if os.name == "posix":
             os.chmod(vnc_passwd_path, 0o600)
-            chown_ntsc(vnc_passwd_path.parent, recursive=True)
+            chown_guest(vnc_passwd_path.parent, self._username, recursive=True)
         return True
 
     def _ensure_xstartup(self) -> Path:
@@ -406,7 +407,7 @@ class DesktopManager:
             )
             if os.name == "posix":
                 os.chmod(xstartup, 0o755)
-                chown_ntsc(vnc_dir, recursive=True)
+                chown_guest(vnc_dir, self._username, recursive=True)
         return xstartup
 
     async def _start_vnc(self) -> None:
@@ -424,9 +425,11 @@ class DesktopManager:
             raise DesktopStartError("Refusing insecure VNC startup while vnc_password is configured")
 
         if os.name == "posix" and self._run_cmd is _default_runner:
-            ident = get_ntsc_identity()
+            ident = get_guest_identity(self._username)
             if ident is None:
-                raise DesktopStartError("Cannot start VNC desktop: guest user 'ntsc' does not exist")
+                raise DesktopStartError(
+                    f"Cannot start VNC desktop: guest user '{self._username}' does not exist"
+                )
             uid, gid, extra_gids, home_dir, _ = ident
             xstartup = self._ensure_xstartup()
 
@@ -457,8 +460,8 @@ class DesktopManager:
                 if not k.startswith("NTSCVM_")
             }
             child_env["HOME"] = home_dir
-            child_env["USER"] = "ntsc"
-            child_env["LOGNAME"] = "ntsc"
+            child_env["USER"] = self._username
+            child_env["LOGNAME"] = self._username
             child_env["DISPLAY"] = ":1"
 
             spawn_kwargs: dict[str, object] = {"cwd": home_dir, "env": child_env}

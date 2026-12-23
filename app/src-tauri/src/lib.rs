@@ -1,11 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use chrono::DateTime;
+use ntscvm_core::arch::VmEventKind;
 use ntscvm_core::diagnose::launch_elevated_whpx_enable;
 use ntscvm_core::doctor::inspect_install_drive;
 use ntscvm_core::downloader::{
@@ -17,25 +18,72 @@ use ntscvm_core::paths::{
     windows_system_binary,
 };
 use ntscvm_core::secrets::{
-    discover_host_ssh_public_keys, is_valid_ssh_public_key, load_or_create_secrets,
+    discover_host_ssh_public_keys, get_or_create_instance_root_password, is_valid_ssh_public_key,
+    load_or_create_secrets,
 };
 use ntscvm_core::{
     AgentTransport, AppSnapshot, AptMirrorRequest, CacheCleanResult, CaptureStartRequest,
     DesktopMode, DistroId, DoctorReport, ExecRequest, FailureDiagnosis, HostMetricsSampler,
-    HostProxyDetection, ImageTier, InstallDriveInfo, MirrorProbe, PackageCatalogResponse,
-    PackageInstallRequest, PackageInstallResponse, PortForwardRule, Protocol, ProxyConfigRequest,
-    ResetMode, RuntimeState, ToolkitId, VmConfig, VmInstance, VmLifecycle, VmManager, VmState,
+    HostProxyDetection, ImageTier, InstallDriveInfo, MirrorProbe, NetworkMode,
+    PackageCatalogResponse, PackageInstallRequest, PackageInstallResponse, PackageSearchResponse,
+    PortForwardRule, Protocol, ProxyConfigRequest, ResetMode, RuntimeState, ShellSetupResponse,
+    ToolkitId, VmConfig, VmInstance, VmLifecycle, VmManager, VmNetworkConfig, VmState,
+    derive_subnet_gateway_dns,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_updater::UpdaterExt;
 
-const RELEASES_URL: &str = "https://github.com/Asanagl/NtscVM-Cage/releases";
+const RELEASES_URL: &str = "https://github.com/Asanagl/Tinsley-VM/releases";
+const TRAY_ID: &str = "ntscvm-tray";
+const SNAPSHOT_THROTTLE_MS: u64 = 250;
+const IDLE_RECLAIM_DELAY_SECS: u64 = 60;
+
+struct TrayLabels {
+    show: &'static str,
+    start_vm: &'static str,
+    stop_vm: &'static str,
+    quit: &'static str,
+}
+
+fn tray_labels_for(lang: &str) -> TrayLabels {
+    if lang.eq_ignore_ascii_case("en-US") || lang.starts_with("en") {
+        TrayLabels {
+            show: "Show",
+            start_vm: "Start VM",
+            stop_vm: "Stop VM",
+            quit: "Quit",
+        }
+    } else {
+        TrayLabels {
+            show: "显示窗口",
+            start_vm: "启动虚拟机",
+            stop_vm: "停止虚拟机",
+            quit: "退出",
+        }
+    }
+}
+
+pub struct TrayMenuHandles {
+    pub show: MenuItem<tauri::Wry>,
+    pub vm_toggle: MenuItem<tauri::Wry>,
+    pub quit: MenuItem<tauri::Wry>,
+}
 
 pub struct AppState {
     pub manager: Arc<VmManager>,
     pub host_sampler: Arc<Mutex<HostMetricsSampler>>,
     pub install_drive_cache: Mutex<Option<(PathBuf, InstallDriveInfo)>>,
+    pub seq: AtomicU64,
+    pub window_visible: AtomicBool,
+    pub quitting: AtomicBool,
+    pub idle_reclaim_gen: AtomicU64,
+    pub idle_reclaim_requested: AtomicBool,
+    pub visibility_lock: tokio::sync::Mutex<()>,
+    pub tray_menu: Mutex<Option<TrayMenuHandles>>,
 }
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -125,6 +173,7 @@ pub struct DesktopCredentials {
     pub username: String,
     pub vnc_password: String,
     pub rdp_password: String,
+    pub root_password: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,25 +228,43 @@ fn updater_pubkey_configured(app: &AppHandle) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
-fn normalize_guest_rel_path(path: &str) -> String {
+fn active_guest_username(state: &AppState) -> String {
+    if let Ok(cfg) = state.manager.load_config() {
+        let active_id = cfg.active_instance_id.as_str();
+        if let Some(inst) = cfg
+            .instances
+            .iter()
+            .find(|i| !active_id.is_empty() && i.id == active_id)
+            .or_else(|| cfg.instances.first())
+        {
+            return inst.effective_guest_username().to_string();
+        }
+    }
+    "ntsc".to_string()
+}
+
+fn normalize_guest_rel_path(path: &str, username: &str) -> String {
     let trimmed = path.trim();
-    if trimmed == "/home/ntsc" || trimmed == "/home/ntsc/" || trimmed.is_empty() {
+    let home = format!("/home/{username}");
+    let home_slash = format!("{home}/");
+    if trimmed == home || trimmed == home_slash || trimmed.is_empty() {
         return String::new();
     }
     trimmed
-        .strip_prefix("/home/ntsc/")
+        .strip_prefix(&home_slash)
         .unwrap_or(trimmed)
         .trim_start_matches('/')
         .to_string()
 }
 
-fn to_guest_abs_path(rel_or_abs: &str) -> String {
-    if rel_or_abs.starts_with("/home/ntsc") {
+fn to_guest_abs_path(rel_or_abs: &str, username: &str) -> String {
+    let home = format!("/home/{username}");
+    if rel_or_abs == home || rel_or_abs.starts_with(&format!("{home}/")) {
         rel_or_abs.to_string()
     } else if rel_or_abs.is_empty() {
-        "/home/ntsc".to_string()
+        home
     } else {
-        format!("/home/ntsc/{}", rel_or_abs.trim_start_matches('/'))
+        format!("{home}/{}", rel_or_abs.trim_start_matches('/'))
     }
 }
 
@@ -210,48 +277,65 @@ async fn cmd_doctor(state: State<'_, AppState>) -> Result<DoctorReport, String> 
         .map_err(err_str)
 }
 
-#[tauri::command]
-async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+pub async fn build_snapshot(state: &AppState) -> Result<AppSnapshot, String> {
     let config = state.manager.load_config().map_err(err_str)?;
     let paths = state.manager.effective_paths_for(&config);
     let storage_root = paths.storage_root().to_path_buf();
 
     let install_drive = {
-        let mut cache = state
-            .install_drive_cache
-            .lock()
-            .map_err(|_| "install_drive_cache lock poisoned".to_string())?;
-        if let Some((ref cached_root, ref info)) = *cache
-            && *cached_root == storage_root
-        {
-            Some(info.clone())
+        let cached = {
+            let cache = state
+                .install_drive_cache
+                .lock()
+                .map_err(|_| "install_drive_cache lock poisoned".to_string())?;
+            cache
+                .as_ref()
+                .filter(|(cached_root, _)| *cached_root == storage_root)
+                .map(|(_, info)| info.clone())
+        };
+        if let Some(info) = cached {
+            Some(info)
         } else {
-            let info = inspect_install_drive(&paths);
-            *cache = Some((storage_root, info.clone()));
+            let paths_clone = paths.clone();
+            let info = tokio::task::spawn_blocking(move || inspect_install_drive(&paths_clone))
+                .await
+                .map_err(err_str)?;
+            if let Ok(mut cache) = state.install_drive_cache.lock() {
+                *cache = Some((storage_root, info.clone()));
+            }
             Some(info)
         }
     };
 
+    let (instance_states, all_qemu_pids) = state.manager.all_instance_states(&config, &paths).await;
     let runtime = state
         .manager
         .status_with(&config, &paths)
         .await
         .map_err(err_str)?;
 
-    let qemu_pid = runtime.qemu_pid;
     let sampler = Arc::clone(&state.host_sampler);
     let host_fut = tokio::task::spawn_blocking(move || {
-        sampler.lock().ok().map(|mut guard| guard.sample(qemu_pid))
+        sampler
+            .lock()
+            .ok()
+            .map(|mut guard| guard.sample_pids(&all_qemu_pids))
     });
 
-    let (health, host_res) = if runtime.state == VmState::Running {
-        let (h_res, host_join) =
-            tokio::join!(state.manager.guest_health_for_runtime(&runtime), host_fut);
-        (h_res.ok(), host_join)
+    let (health, balloon, host_res) = if runtime.state == VmState::Running {
+        let (h_res, b_res, host_join) = tokio::join!(
+            state.manager.guest_health_for_runtime(&runtime),
+            state.manager.balloon_state(),
+            host_fut
+        );
+        (h_res.ok(), b_res.ok().flatten(), host_join)
     } else {
-        (None, host_fut.await)
+        (None, None, host_fut.await)
     };
     let host = host_res.ok().flatten();
+
+    let push_active = runtime.state == VmState::Running && state.manager.push_active();
+    let seq = state.seq.fetch_add(1, Ordering::Relaxed) + 1;
 
     Ok(AppSnapshot {
         config,
@@ -259,7 +343,288 @@ async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, Str
         health,
         host,
         install_drive,
+        balloon,
+        push_active,
+        seq,
+        instance_states,
     })
+}
+
+fn refresh_tray_menu(app: &AppHandle, lang: &str, vm_state: VmState) {
+    let state = app.state::<AppState>();
+    let Ok(guard) = state.tray_menu.lock() else {
+        return;
+    };
+    let Some(ref handles) = *guard else {
+        return;
+    };
+    let labels = tray_labels_for(lang);
+    let _ = handles.show.set_text(labels.show);
+    let _ = handles.quit.set_text(labels.quit);
+    if vm_state.can_stop() {
+        let _ = handles.vm_toggle.set_text(labels.stop_vm);
+        let _ = handles.vm_toggle.set_enabled(vm_state == VmState::Running);
+    } else {
+        let _ = handles.vm_toggle.set_text(labels.start_vm);
+        let _ = handles.vm_toggle.set_enabled(vm_state.can_start());
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.window_visible.store(true, Ordering::SeqCst);
+    state.idle_reclaim_gen.fetch_add(1, Ordering::SeqCst);
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+
+    let mgr = Arc::clone(&state.manager);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = app_clone.state::<AppState>();
+        {
+            let _vis_guard = st.visibility_lock.lock().await;
+            let visible = st.window_visible.load(Ordering::SeqCst);
+            mgr.set_push_visible(visible).await;
+            if visible && st.idle_reclaim_requested.swap(false, Ordering::SeqCst) {
+                let _ = mgr.set_idle_reclaim(false).await;
+            }
+        }
+        if !st.window_visible.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(snap) = build_snapshot(&st).await {
+            refresh_tray_menu(&app_clone, &snap.config.language, snap.runtime.state);
+            if st.window_visible.load(Ordering::SeqCst) {
+                let _ = app_clone.emit("ntscvm://snapshot", &snap);
+            }
+        }
+    });
+}
+
+fn hide_main_window(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.window_visible.store(false, Ordering::SeqCst);
+
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.hide();
+    }
+
+    let reclaim_gen = state.idle_reclaim_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let mgr = Arc::clone(&state.manager);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let st = app_clone.state::<AppState>();
+        {
+            let _vis_guard = st.visibility_lock.lock().await;
+            let visible = st.window_visible.load(Ordering::SeqCst);
+            mgr.set_push_visible(visible).await;
+        }
+        tokio::time::sleep(Duration::from_secs(IDLE_RECLAIM_DELAY_SECS)).await;
+        if st.idle_reclaim_gen.load(Ordering::SeqCst) != reclaim_gen
+            || st.window_visible.load(Ordering::SeqCst)
+            || st.quitting.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let idle_enabled = mgr.load_config().map(|c| c.idle_reclaim).unwrap_or(true);
+        if !idle_enabled {
+            return;
+        }
+        let _vis_guard = st.visibility_lock.lock().await;
+        if st.idle_reclaim_gen.load(Ordering::SeqCst) != reclaim_gen
+            || st.window_visible.load(Ordering::SeqCst)
+            || st.quitting.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        if let Ok(rt) = mgr.status().await
+            && rt.state == VmState::Running
+        {
+            st.idle_reclaim_requested.store(true, Ordering::SeqCst);
+            if let Err(err) = mgr.set_idle_reclaim(true).await {
+                st.idle_reclaim_requested.store(false, Ordering::SeqCst);
+                eprintln!("ntscvm tray idle_reclaim(true) failed: {err}");
+            }
+        }
+    });
+}
+
+fn toggle_main_window(app: &AppHandle) {
+    let visible = app
+        .state::<AppState>()
+        .window_visible
+        .load(Ordering::SeqCst);
+    if visible {
+        hide_main_window(app);
+    } else {
+        show_main_window(app);
+    }
+}
+
+fn setup_tray(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let lang = state
+        .manager
+        .load_config()
+        .map(|c| c.language)
+        .unwrap_or_else(|_| "zh-CN".to_string());
+    let labels = tray_labels_for(&lang);
+
+    let show_item =
+        MenuItem::with_id(app, "show", labels.show, true, None::<&str>).map_err(err_str)?;
+    let vm_toggle_item = MenuItem::with_id(app, "vm_toggle", labels.start_vm, false, None::<&str>)
+        .map_err(err_str)?;
+    let sep = PredefinedMenuItem::separator(app).map_err(err_str)?;
+    let quit_item =
+        MenuItem::with_id(app, "quit", labels.quit, true, None::<&str>).map_err(err_str)?;
+
+    let menu =
+        Menu::with_items(app, &[&show_item, &vm_toggle_item, &sep, &quit_item]).map_err(err_str)?;
+
+    let icon = Image::from_bytes(include_bytes!("../icons/tray.png")).map_err(err_str)?;
+
+    TrayIconBuilder::with_id(TRAY_ID)
+        .icon(icon)
+        .tooltip("Tinsley-VM")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app_handle, event| match event.id.as_ref() {
+            "show" => show_main_window(app_handle),
+            "vm_toggle" => {
+                let mgr = Arc::clone(&app_handle.state::<AppState>().manager);
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(rt) = mgr.status().await {
+                        let action_res = if rt.state.can_stop() {
+                            mgr.stop().await.map(|_| ())
+                        } else if rt.state.can_start() {
+                            mgr.start().await.map(|_| ())
+                        } else {
+                            Ok(())
+                        };
+                        if let Err(err) = action_res {
+                            eprintln!("ntscvm tray vm_toggle failed: {err}");
+                            show_main_window(&handle);
+                        }
+                    }
+                    let st = handle.state::<AppState>();
+                    if let Ok(cfg) = st.manager.load_config()
+                        && let Ok(rt) = st.manager.status().await
+                    {
+                        refresh_tray_menu(&handle, &cfg.language, rt.state);
+                    }
+                });
+            }
+            "quit" => {
+                app_handle
+                    .state::<AppState>()
+                    .quitting
+                    .store(true, Ordering::SeqCst);
+                app_handle.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                toggle_main_window(tray.app_handle());
+            }
+        })
+        .build(app)
+        .map_err(err_str)?;
+
+    if let Ok(mut guard) = state.tray_menu.lock() {
+        *guard = Some(TrayMenuHandles {
+            show: show_item,
+            vm_toggle: vm_toggle_item,
+            quit: quit_item,
+        });
+    }
+
+    Ok(())
+}
+
+fn spawn_snapshot_forwarder(app: AppHandle) {
+    let mut rx = app.state::<AppState>().manager.subscribe();
+    tauri::async_runtime::spawn(async move {
+        let mut dirty = false;
+        let mut runtime_dirty = false;
+        let mut pending_emit = false;
+        let throttle_sleep = tokio::time::sleep(Duration::from_millis(SNAPSHOT_THROTTLE_MS));
+        tokio::pin!(throttle_sleep);
+
+        loop {
+            tokio::select! {
+                recv_res = rx.recv() => {
+                    match recv_res {
+                        Ok(kind) => {
+                            if kind == VmEventKind::Runtime {
+                                runtime_dirty = true;
+                            }
+                            dirty = true;
+                            if !pending_emit {
+                                pending_emit = true;
+                                throttle_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + Duration::from_millis(SNAPSHOT_THROTTLE_MS));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            dirty = true;
+                            runtime_dirty = true;
+                            if !pending_emit {
+                                pending_emit = true;
+                                throttle_sleep
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + Duration::from_millis(SNAPSHOT_THROTTLE_MS));
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                () = &mut throttle_sleep, if pending_emit => {
+                    pending_emit = false;
+                    if !dirty {
+                        continue;
+                    }
+                    dirty = false;
+                    let st = app.state::<AppState>();
+                    let visible = st.window_visible.load(Ordering::SeqCst);
+                    if visible {
+                        if let Ok(snap) = build_snapshot(&st).await {
+                            if runtime_dirty {
+                                runtime_dirty = false;
+                                refresh_tray_menu(&app, &snap.config.language, snap.runtime.state);
+                            }
+                            if st.window_visible.load(Ordering::SeqCst) {
+                                let _ = app.emit("ntscvm://snapshot", &snap);
+                            }
+                        }
+                    } else if runtime_dirty {
+                        runtime_dirty = false;
+                        if let Ok(cfg) = st.manager.load_config()
+                            && let Ok(rt) = st.manager.status().await
+                        {
+                            refresh_tray_menu(&app, &cfg.language, rt.state);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
+async fn cmd_get_snapshot(state: State<'_, AppState>) -> Result<AppSnapshot, String> {
+    build_snapshot(&state).await
 }
 
 #[tauri::command]
@@ -378,6 +743,55 @@ async fn cmd_vm_stop(state: State<'_, AppState>) -> Result<RuntimeState, String>
 }
 
 #[tauri::command]
+async fn cmd_vm_start_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<RuntimeState, String> {
+    state
+        .manager
+        .start_instance(&instance_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_vm_stop_instance(
+    state: State<'_, AppState>,
+    instance_id: String,
+) -> Result<RuntimeState, String> {
+    state
+        .manager
+        .stop_instance(&instance_id)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_update_instance_network(
+    state: State<'_, AppState>,
+    instance_id: String,
+    network: VmNetworkConfig,
+) -> Result<VmConfig, String> {
+    state
+        .manager
+        .update_instance_network(&instance_id, network)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_suggest_guest_ip(
+    state: State<'_, AppState>,
+    subnet_cidr: String,
+    exclude_instance_id: Option<String>,
+) -> Result<String, String> {
+    state
+        .manager
+        .suggest_guest_ip(&subnet_cidr, exclude_instance_id.as_deref())
+        .map_err(err_str)
+}
+
+#[tauri::command]
 async fn cmd_vm_restart(state: State<'_, AppState>) -> Result<RuntimeState, String> {
     state.manager.restart().await.map_err(err_str)
 }
@@ -422,6 +836,7 @@ async fn cmd_upgrade_to_desktop(
         let res = client
             .install_packages(&PackageInstallRequest {
                 toolkits: vec!["desktop".to_string()],
+                packages: Vec::new(),
             })
             .await
             .map_err(err_str)?;
@@ -597,10 +1012,11 @@ async fn cmd_guest_exec(
     command: String,
 ) -> Result<ExecCommandResult, String> {
     let client = state.manager.agent_client().map_err(err_str)?;
+    let home = format!("/home/{}", active_guest_username(&state));
     let resp = client
         .exec(&ExecRequest {
             command,
-            cwd: Some("/home/ntsc".to_string()),
+            cwd: Some(home),
             timeout_sec: Some(30),
         })
         .await
@@ -635,10 +1051,11 @@ async fn cmd_capture_start(
 async fn cmd_capture_stop(state: State<'_, AppState>) -> Result<CaptureFileResult, String> {
     let client = state.manager.agent_client().map_err(err_str)?;
     let resp = client.capture_stop().await.map_err(err_str)?;
+    let user = active_guest_username(&state);
     Ok(CaptureFileResult {
         file: resp
             .file_path
-            .unwrap_or_else(|| "/home/ntsc/captures/edge.pcapng".to_string()),
+            .unwrap_or_else(|| format!("/home/{user}/captures/edge.pcapng")),
     })
 }
 
@@ -648,14 +1065,15 @@ async fn cmd_files_list(
     path: String,
 ) -> Result<Vec<UiFileEntry>, String> {
     let client = state.manager.agent_client().map_err(err_str)?;
-    let rel = normalize_guest_rel_path(&path);
+    let user = active_guest_username(&state);
+    let rel = normalize_guest_rel_path(&path, &user);
     let resp = client.list_files(&rel).await.map_err(err_str)?;
     Ok(resp
         .entries
         .into_iter()
         .map(|e| UiFileEntry {
             name: e.name,
-            path: to_guest_abs_path(&e.path),
+            path: to_guest_abs_path(&e.path, &user),
             is_dir: e.is_dir,
             size: e.size,
             modified: format_unix_mtime(e.mtime),
@@ -674,7 +1092,8 @@ async fn cmd_files_upload(
         .decode(content_base64.as_bytes())
         .map_err(|e| format!("invalid base64 payload: {e}"))?;
     let client = state.manager.agent_client().map_err(err_str)?;
-    let rel_dir = normalize_guest_rel_path(&dir_path);
+    let user = active_guest_username(&state);
+    let rel_dir = normalize_guest_rel_path(&dir_path, &user);
     let rel_target = if rel_dir.is_empty() {
         file_name.clone()
     } else {
@@ -690,7 +1109,7 @@ async fn cmd_files_upload(
         .unwrap_or(0);
     Ok(UiFileEntry {
         name: file_name,
-        path: to_guest_abs_path(&uploaded.path),
+        path: to_guest_abs_path(&uploaded.path, &user),
         is_dir: false,
         size: uploaded.size,
         modified: format_unix_mtime(now_secs),
@@ -748,7 +1167,8 @@ async fn cmd_files_download(
     dest_path: Option<String>,
 ) -> Result<DownloadFileResult, String> {
     let client = state.manager.agent_client().map_err(err_str)?;
-    let rel = normalize_guest_rel_path(&path);
+    let user = active_guest_username(&state);
+    let rel = normalize_guest_rel_path(&path, &user);
     let bytes = client.download_file(&rel).await.map_err(err_str)?;
     const MAX_HOST_DOWNLOAD_BYTES: usize = 256 * 1024 * 1024;
     if bytes.len() > MAX_HOST_DOWNLOAD_BYTES {
@@ -793,6 +1213,32 @@ async fn cmd_update_resources(
             Ok(())
         })
         .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_update_performance_settings(
+    state: State<'_, AppState>,
+    fast_boot: bool,
+    close_to_tray: bool,
+    idle_reclaim: bool,
+) -> Result<VmConfig, String> {
+    let saved = state
+        .manager
+        .mutate_config(|cfg| {
+            cfg.fast_boot = fast_boot;
+            cfg.close_to_tray = close_to_tray;
+            cfg.idle_reclaim = idle_reclaim;
+            Ok(())
+        })
+        .map_err(err_str)?;
+    if !idle_reclaim {
+        state.idle_reclaim_gen.fetch_add(1, Ordering::SeqCst);
+        let _vis_guard = state.visibility_lock.lock().await;
+        if state.idle_reclaim_requested.swap(false, Ordering::SeqCst) {
+            let _ = state.manager.set_idle_reclaim(false).await;
+        }
+    }
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -844,7 +1290,7 @@ async fn cmd_network_proxy(
     if port == Some(0) {
         return Err("host proxy port must be 1..=65535 (use null to disable)".to_string());
     }
-    state
+    let cfg = state
         .manager
         .mutate_config(|cfg| {
             cfg.host_proxy_port = port;
@@ -852,7 +1298,18 @@ async fn cmd_network_proxy(
         })
         .map_err(err_str)?;
 
-    if let Ok(client) = state.manager.agent_client() {
+    let (is_sandbox, gw_ip) = match cfg.active_instance() {
+        Some(inst) if inst.network.mode == NetworkMode::Sandbox => (true, "10.0.2.2".to_string()),
+        Some(inst) if inst.network.mode == NetworkMode::Nat => (
+            false,
+            derive_subnet_gateway_dns(&inst.network.subnet_cidr)
+                .map(|(gw, _)| gw)
+                .unwrap_or_else(|_| "10.0.2.2".to_string()),
+        ),
+        _ => (false, "10.0.2.2".to_string()),
+    };
+
+    if !is_sandbox && let Ok(client) = state.manager.agent_client() {
         let resp = client
             .set_network_proxy(&ProxyConfigRequest {
                 enabled: port.is_some(),
@@ -866,7 +1323,11 @@ async fn cmd_network_proxy(
     }
 
     Ok(ProxyResult {
-        proxy_url: port.map(|p| format!("http://10.0.2.2:{p}")),
+        proxy_url: if is_sandbox {
+            None
+        } else {
+            port.map(|p| format!("http://{gw_ip}:{p}"))
+        },
     })
 }
 
@@ -906,6 +1367,9 @@ async fn cmd_create_instance(
     memory_mb: u32,
     use_proxy: Option<bool>,
     proxy_port: Option<u16>,
+    guest_username: Option<String>,
+    root_password: Option<String>,
+    custom_packages: Option<Vec<String>>,
 ) -> Result<VmInstance, String> {
     let app_progress = app.clone();
     let app_logs = app.clone();
@@ -921,6 +1385,9 @@ async fn cmd_create_instance(
                 manifest_path: None,
                 use_download_proxy: use_proxy,
                 download_proxy_port: proxy_port,
+                guest_username: guest_username.as_deref(),
+                root_password: root_password.as_deref(),
+                custom_packages: custom_packages.unwrap_or_default(),
             },
             |progress| {
                 let _ = app_progress.emit("ntscvm://download-progress", &progress);
@@ -1140,7 +1607,7 @@ async fn cmd_switch_instance(
     id: String,
 ) -> Result<AppSnapshot, String> {
     state.manager.switch_instance(&id).await.map_err(err_str)?;
-    cmd_get_snapshot(state).await
+    build_snapshot(&state).await
 }
 
 #[tauri::command]
@@ -1149,20 +1616,50 @@ async fn cmd_delete_instance(
     id: String,
 ) -> Result<AppSnapshot, String> {
     state.manager.delete_instance(&id).await.map_err(err_str)?;
-    cmd_get_snapshot(state).await
+    build_snapshot(&state).await
 }
 
 #[tauri::command]
 async fn cmd_get_desktop_credentials(
     state: State<'_, AppState>,
 ) -> Result<DesktopCredentials, String> {
-    let paths = state.manager.effective_paths().map_err(err_str)?;
+    let cfg = state.manager.load_config().map_err(err_str)?;
+    let paths = state.manager.effective_paths_for(&cfg);
+    let active_id = cfg.active_instance_id.as_str();
+    let (inst_id, username) = match cfg
+        .instances
+        .iter()
+        .find(|i| !active_id.is_empty() && i.id == active_id)
+        .or_else(|| cfg.instances.first())
+    {
+        Some(inst) => (inst.id.clone(), inst.effective_guest_username().to_string()),
+        None => ("default".to_string(), "ntsc".to_string()),
+    };
     let store = load_or_create_secrets(&paths).map_err(err_str)?;
+    let root_password = get_or_create_instance_root_password(&paths, &inst_id).map_err(err_str)?;
     Ok(DesktopCredentials {
-        username: "ntsc".to_string(),
+        username,
         vnc_password: store.vnc_password,
         rdp_password: store.rdp_password,
+        root_password,
     })
+}
+
+#[tauri::command]
+async fn cmd_update_root_password(
+    state: State<'_, AppState>,
+    root_password: String,
+) -> Result<(), String> {
+    state
+        .manager
+        .update_root_password(&root_password)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_setup_zsh_shell(state: State<'_, AppState>) -> Result<ShellSetupResponse, String> {
+    state.manager.setup_zsh_shell().await.map_err(err_str)
 }
 
 #[tauri::command]
@@ -1214,14 +1711,29 @@ async fn cmd_packages_catalog(
 }
 
 #[tauri::command]
+async fn cmd_packages_search(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<u16>,
+) -> Result<PackageSearchResponse, String> {
+    state
+        .manager
+        .search_packages(&query, limit.unwrap_or(25))
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 async fn cmd_packages_install(
     state: State<'_, AppState>,
     toolkits: Vec<String>,
+    packages: Option<Vec<String>>,
 ) -> Result<PackageInstallResponse, String> {
     let client = state.manager.agent_client().map_err(err_str)?;
     let resp = client
         .install_packages(&PackageInstallRequest {
             toolkits: toolkits.clone(),
+            packages: packages.unwrap_or_default(),
         })
         .await
         .map_err(err_str)?;
@@ -1357,10 +1869,7 @@ async fn cmd_open_folder(path: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let manager =
-        Arc::new(VmManager::discover().expect("failed to initialize NtscVM-Cage VmManager"));
-    manager
-        .acquire_instance_lock()
-        .expect("another NtscVM-Cage instance is already running for this data directory");
+        Arc::new(VmManager::discover().expect("failed to initialize Tinsley-VM VmManager"));
 
     let mut updater_plugin = tauri_plugin_updater::Builder::new();
     if let Some(pubkey) = option_env!("NTSCVM_UPDATER_PUBKEY")
@@ -1371,11 +1880,62 @@ pub fn run() {
     }
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(updater_plugin.build())
         .manage(AppState {
             manager,
             host_sampler: Arc::new(Mutex::new(HostMetricsSampler::new())),
             install_drive_cache: Mutex::new(None),
+            seq: AtomicU64::new(0),
+            window_visible: AtomicBool::new(true),
+            quitting: AtomicBool::new(false),
+            idle_reclaim_gen: AtomicU64::new(0),
+            idle_reclaim_requested: AtomicBool::new(false),
+            visibility_lock: tokio::sync::Mutex::new(()),
+            tray_menu: Mutex::new(None),
+        })
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            // Acquire the per-data-dir lock only on the primary process (after single-instance check).
+            state
+                .manager
+                .acquire_instance_lock()
+                .map_err(|e| format!("another Tinsley-VM instance is already running: {e}"))?;
+            setup_tray(app.handle())?;
+            spawn_snapshot_forwarder(app.handle().clone());
+
+            let mgr = Arc::clone(&state.manager);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                mgr.set_push_visible(true).await;
+                let st = handle.state::<AppState>();
+                if let Ok(cfg) = st.manager.load_config()
+                    && let Ok(rt) = st.manager.status().await
+                {
+                    refresh_tray_menu(&handle, &cfg.language, rt.state);
+                }
+            });
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app_handle = window.app_handle();
+                let st = app_handle.state::<AppState>();
+                if st.quitting.load(Ordering::SeqCst) {
+                    return;
+                }
+                let close_to_tray = st
+                    .manager
+                    .load_config()
+                    .map(|c| c.close_to_tray)
+                    .unwrap_or(true);
+                if close_to_tray {
+                    api.prevent_close();
+                    hide_main_window(app_handle);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             cmd_doctor,
@@ -1385,6 +1945,10 @@ pub fn run() {
             cmd_import_image,
             cmd_vm_start,
             cmd_vm_stop,
+            cmd_vm_start_instance,
+            cmd_vm_stop_instance,
+            cmd_update_instance_network,
+            cmd_suggest_guest_ip,
             cmd_vm_restart,
             cmd_vm_reset_system,
             cmd_vm_factory_reset,
@@ -1397,6 +1961,8 @@ pub fn run() {
             cmd_desktop_stop,
             cmd_open_rdp,
             cmd_get_desktop_credentials,
+            cmd_update_root_password,
+            cmd_setup_zsh_shell,
             cmd_guest_exec,
             cmd_capture_start,
             cmd_capture_stop,
@@ -1404,6 +1970,7 @@ pub fn run() {
             cmd_files_upload,
             cmd_files_download,
             cmd_update_resources,
+            cmd_update_performance_settings,
             cmd_migrate_storage,
             cmd_apt_mirror,
             cmd_network_proxy,
@@ -1425,6 +1992,7 @@ pub fn run() {
             cmd_list_host_ssh_keys,
             cmd_update_ssh_settings,
             cmd_packages_catalog,
+            cmd_packages_search,
             cmd_packages_install,
             cmd_pick_file,
             cmd_pick_folder,
@@ -1433,7 +2001,7 @@ pub fn run() {
             cmd_open_folder,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building NtscVM-Cage Tauri application");
+        .expect("error while building Tinsley-VM Tauri application");
 
     let shutdown_started = Arc::new(AtomicBool::new(false));
     let shutdown_complete = Arc::new(AtomicBool::new(false));
@@ -1449,11 +2017,7 @@ pub fn run() {
                 let handle = app_handle.clone();
                 let done_flag = Arc::clone(&shutdown_complete);
                 tauri::async_runtime::spawn(async move {
-                    if let Ok(rt) = mgr.status().await
-                        && rt.state.is_active()
-                    {
-                        let _ = mgr.stop().await;
-                    }
+                    mgr.stop_all().await;
                     done_flag.store(true, Ordering::SeqCst);
                     handle.exit(0);
                 });

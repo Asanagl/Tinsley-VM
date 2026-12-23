@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -27,6 +28,163 @@ async def _default_run_cmd(cmd: list[str]) -> tuple[int, str, str]:
         out.decode("utf-8", errors="replace"),
         err.decode("utf-8", errors="replace"),
     )
+
+
+PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}$")
+_MAX_CUSTOM_PACKAGES = 64
+_WIRESHARK_PACKAGES = frozenset({"wireshark", "tshark", "wireshark-cli"})
+
+
+def validate_package_name(raw: str) -> str:
+    """Validate a single apt/dnf package name against strict safe characters."""
+    if not isinstance(raw, str):
+        raise ValueError("Package name must be a string")
+    pkg = raw.strip()
+    if not pkg or not PACKAGE_NAME_RE.fullmatch(pkg):
+        raise ValueError(f"Invalid package name: {raw!r}")
+    return pkg
+
+
+def validate_package_list(
+    raw_pkgs: list[str],
+    *,
+    max_count: int = _MAX_CUSTOM_PACKAGES,
+) -> list[str]:
+    """Validate and deduplicate a list of custom package names."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_pkgs:
+        name = validate_package_name(raw)
+        if name not in seen:
+            seen.add(name)
+            out.append(name)
+    if len(out) > max_count:
+        raise ValueError(f"Too many packages requested (max {max_count})")
+    return out
+
+
+def _has_apt_package_lists(lists_dir: Path = Path("/var/lib/apt/lists")) -> bool:
+    if not lists_dir.is_dir():
+        return False
+    try:
+        return any(
+            p.is_file() and (p.name.endswith("_Packages") or p.name.endswith("_Packages.lz4"))
+            for p in lists_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _parse_apt_search_output(raw: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for line in raw.splitlines():
+        if " - " not in line:
+            continue
+        name, summary = line.split(" - ", 1)
+        pkg = name.strip()
+        if not pkg or not PACKAGE_NAME_RE.fullmatch(pkg):
+            continue
+        out.append((pkg, summary.strip()))
+    return out
+
+
+def _parse_dnf_search_output(raw: str) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("=") or " : " not in s:
+            continue
+        left, summary = s.split(" : ", 1)
+        pkg = left.strip()
+        if "." in pkg:
+            base, arch = pkg.rsplit(".", 1)
+            if arch in ("x86_64", "noarch", "i686", "aarch64"):
+                pkg = base
+        if not pkg or not PACKAGE_NAME_RE.fullmatch(pkg) or pkg in seen:
+            continue
+        seen.add(pkg)
+        out.append((pkg, summary.strip()))
+    return out
+
+
+async def search_packages(
+    query: str,
+    *,
+    limit: int = 25,
+    distro_id: str | None = None,
+    run_cmd: CommandRunner = _default_run_cmd,
+    os_release_path: Path = Path("/etc/os-release"),
+) -> dict[str, Any]:
+    """Search apt/dnf repositories safely without a shell and cross-check installed status."""
+    if not isinstance(query, str):
+        raise ValueError("Search query must be a string")
+    q = query.strip()
+    if (
+        not q
+        or len(q) > 64
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in q)
+    ):
+        raise ValueError("Search query must be 1..=64 printable characters")
+    clamped_limit = max(1, min(50, int(limit)))
+
+    info = detect_os_release(os_release_path)
+    resolved_distro = distro_id or info["distro_id"]
+    pkg_mgr = "dnf" if resolved_distro in ("centos_stream9", "fedora42") else "apt"
+
+    parsed: list[tuple[str, str]] = []
+    if pkg_mgr == "apt":
+        if (
+            os.name == "posix"
+            and run_cmd is _default_run_cmd
+            and not _has_apt_package_lists()
+        ):
+            await run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"])
+        rc, out, _ = await run_cmd(["apt-cache", "search", "--", q])
+        if rc == 0 and out:
+            parsed = _parse_apt_search_output(out)
+        elif (
+            not parsed
+            and os.name == "posix"
+            and run_cmd is _default_run_cmd
+            and not _has_apt_package_lists()
+        ):
+            await run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"])
+            rc2, out2, _ = await run_cmd(["apt-cache", "search", "--", q])
+            if rc2 == 0 and out2:
+                parsed = _parse_apt_search_output(out2)
+    else:
+        rc, out, _ = await run_cmd(["dnf", "search", "-q", "--", q])
+        if rc == 0 and out:
+            parsed = _parse_dnf_search_output(out)
+
+    q_lower = q.lower()
+    parsed.sort(
+        key=lambda item: (
+            0 if item[0].lower() == q_lower else (1 if item[0].lower().startswith(q_lower) else 2),
+            len(item[0]),
+            item[0].lower(),
+        )
+    )
+    trimmed = parsed[:clamped_limit]
+
+    installed_set: set[str] = set()
+    if trimmed and (os.name == "posix" or run_cmd is not _default_run_cmd):
+        installed_set = await _query_installed_packages(pkg_mgr, run_cmd)
+
+    return {
+        "distro": resolved_distro,
+        "pkg_manager": pkg_mgr,
+        "query": q,
+        "results": [
+            {
+                "name": name,
+                "summary": summary,
+                "installed": name in installed_set,
+            }
+            for name, summary in trimmed
+        ],
+    }
 
 
 TOOLKIT_CATALOG: list[dict[str, Any]] = [
@@ -312,12 +470,16 @@ async def get_package_catalog(
     }
 
 
-async def _post_install_wireshark_setup(run_cmd: CommandRunner) -> None:
-    """Grant non-root dumpcap/wireshark capture permissions to user `ntsc`."""
+async def _post_install_wireshark_setup(
+    run_cmd: CommandRunner,
+    username: str = "ntsc",
+) -> None:
+    """Grant non-root dumpcap/wireshark capture permissions to the guest user."""
     if os.name != "posix" and run_cmd is _default_run_cmd:
         return
+    target_user = (username or "ntsc").strip() or "ntsc"
     await run_cmd(["groupadd", "-f", "wireshark"])
-    await run_cmd(["usermod", "-aG", "wireshark", "ntsc"])
+    await run_cmd(["usermod", "-aG", "wireshark", target_user])
     dumpcap = shutil.which("dumpcap") or "/usr/bin/dumpcap"
     if os.name != "posix" or Path(dumpcap).exists():
         await run_cmd(["chgrp", "wireshark", dumpcap])
@@ -333,7 +495,8 @@ async def _post_install_desktop_setup(
     if os.name != "posix" and run_cmd is _default_run_cmd:
         return
 
-    await _post_install_wireshark_setup(run_cmd)
+    user = (cfg.guest_username if cfg is not None else "ntsc") or "ntsc"
+    await _post_install_wireshark_setup(run_cmd, username=user)
     await run_cmd(["systemctl", "disable", "xrdp"])
     await run_cmd(["systemctl", "disable", "xrdp-sesman"])
     if cfg is not None:
@@ -341,19 +504,24 @@ async def _post_install_desktop_setup(
 
 
 async def install_toolkits(
-    toolkit_ids: list[str],
+    toolkit_ids: list[str] | None = None,
+    *,
+    packages: list[str] | None = None,
     distro_id: str | None = None,
     run_cmd: CommandRunner = _default_run_cmd,
     os_release_path: Path = Path("/etc/os-release"),
     cfg: RuntimeConfig | None = None,
 ) -> dict[str, Any]:
-    """Install requested modular toolkits using apt or dnf with per-package fallback."""
-    if not toolkit_ids:
-        raise ValueError("At least one toolkit ID is required")
+    """Install requested toolkits and/or custom packages using apt or dnf with fallback."""
+    kits = list(toolkit_ids or [])
+    custom_pkgs = validate_package_list(list(packages or []))
+    if not kits and not custom_pkgs:
+        raise ValueError("At least one toolkit ID or package name is required")
 
     async with _INSTALL_LOCK:
         return await _install_toolkits_locked(
-            toolkit_ids=toolkit_ids,
+            toolkit_ids=kits,
+            custom_packages=custom_pkgs,
             distro_id=distro_id,
             run_cmd=run_cmd,
             os_release_path=os_release_path,
@@ -364,6 +532,7 @@ async def install_toolkits(
 async def _install_toolkits_locked(
     *,
     toolkit_ids: list[str],
+    custom_packages: list[str],
     distro_id: str | None,
     run_cmd: CommandRunner,
     os_release_path: Path,
@@ -378,6 +547,15 @@ async def _install_toolkits_locked(
         for pkg in resolve_packages_for_distro(tid, resolved_distro):
             if pkg not in requested_pkgs:
                 requested_pkgs.append(pkg)
+    for pkg in custom_packages:
+        if pkg not in requested_pkgs:
+            requested_pkgs.append(pkg)
+
+    needs_wireshark = (
+        "desktop" in toolkit_ids
+        or "packet_sec" in toolkit_ids
+        or any(p in _WIRESHARK_PACKAGES for p in requested_pkgs)
+    )
 
     logs: list[str] = []
     installed: list[str] = []
@@ -394,7 +572,7 @@ async def _install_toolkits_locked(
         rc_upd, out_upd, err_upd = await run_cmd([*env_prefix, "apt-get", "update"])
         logs.append(f"$ apt-get update (rc={rc_upd})\n{out_upd}{err_upd}".strip())
 
-        if "desktop" in toolkit_ids or "packet_sec" in toolkit_ids:
+        if needs_wireshark:
             await run_cmd(
                 [
                     "sh",
@@ -411,6 +589,7 @@ async def _install_toolkits_locked(
                 "-y",
                 "--no-install-recommends",
                 *dpkg_opts,
+                "--",
                 *requested_pkgs,
             ]
         )
@@ -427,6 +606,7 @@ async def _install_toolkits_locked(
                         "-y",
                         "--no-install-recommends",
                         *dpkg_opts,
+                        "--",
                         pkg,
                     ]
                 )
@@ -443,12 +623,14 @@ async def _install_toolkits_locked(
         logs.append(f"$ dnf makecache (rc={rc_upd})\n{out_upd}{err_upd}".strip())
 
         rc_inst, out_inst, err_inst = await run_cmd(
-            ["dnf", "install", "-y", "--allowerasing", "--skip-broken", *requested_pkgs]
+            ["dnf", "install", "-y", "--allowerasing", "--skip-broken", "--", *requested_pkgs]
         )
         logs.append(f"$ dnf install (rc={rc_inst})\n{out_inst}{err_inst}".strip())
         if rc_inst != 0:
             for pkg in requested_pkgs:
-                rc_one, o1, e1 = await run_cmd(["dnf", "install", "-y", "--allowerasing", pkg])
+                rc_one, o1, e1 = await run_cmd(
+                    ["dnf", "install", "-y", "--allowerasing", "--", pkg]
+                )
                 if rc_one == 0:
                     installed.append(pkg)
                 else:
@@ -466,10 +648,11 @@ async def _install_toolkits_locked(
             else:
                 installed.extend(requested_pkgs)
 
+    guest_user = (cfg.guest_username if cfg is not None else "ntsc") or "ntsc"
     if "desktop" in toolkit_ids:
         await _post_install_desktop_setup(run_cmd, cfg=cfg)
-    elif "packet_sec" in toolkit_ids:
-        await _post_install_wireshark_setup(run_cmd)
+    elif needs_wireshark:
+        await _post_install_wireshark_setup(run_cmd, username=guest_user)
 
     exit_code = 0 if installed and not skipped else (0 if installed and len(skipped) < len(requested_pkgs) else 1)
     return {

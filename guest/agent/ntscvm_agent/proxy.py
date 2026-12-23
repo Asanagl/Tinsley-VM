@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from pathlib import Path
@@ -35,8 +36,9 @@ def apply_proxy(
     apt_conf_path: Path = Path("/etc/apt/apt.conf.d/99ntscvm-proxy"),
     profile_path: Path = Path("/etc/profile.d/ntscvm-proxy.sh"),
     dnf_conf_path: Path = Path("/etc/dnf/dnf.conf"),
+    gateway_ip: str = "10.0.2.2",
 ) -> dict[str, Any]:
-    """Sync or clear http://10.0.2.2:<port> in APT, DNF, and shell profile configs."""
+    """Sync or clear http://<gateway_ip>:<port> in APT, DNF, and shell profile configs."""
     if not enabled:
         for p in (apt_conf_path, profile_path):
             if p.exists():
@@ -54,8 +56,12 @@ def apply_proxy(
     if isinstance(port, bool) or port is None or not (1 <= int(port) <= 65535):
         raise ValueError("Valid proxy port (1-65535) is required when enabled=true")
 
-    proxy_url = f"http://10.0.2.2:{int(port)}"
-    no_proxy_val = "localhost,127.0.0.1,10.0.2.2"
+    try:
+        gw = str(ipaddress.IPv4Address((gateway_ip or "10.0.2.2").strip()))
+    except ValueError:
+        gw = "10.0.2.2"
+    proxy_url = f"http://{gw}:{int(port)}"
+    no_proxy_val = f"localhost,127.0.0.1,{gw}"
     apt_content = (
         f'Acquire::http::Proxy "{proxy_url}";\n'
         f'Acquire::https::Proxy "{proxy_url}";\n'

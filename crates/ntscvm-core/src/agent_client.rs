@@ -8,7 +8,8 @@ use crate::arch::{
     CaptureStartRequest, CaptureStartResponse, CaptureStopResponse, CoreError, CoreResult,
     DesktopMode, DesktopModeRequest, ExecRequest, ExecResponse, FileListResponse,
     FileUploadResponse, PackageCatalogResponse, PackageInstallRequest, PackageInstallResponse,
-    ProxyConfigRequest, ProxyConfigResponse, async_trait,
+    PackageSearchResponse, ProxyConfigRequest, ProxyConfigResponse, ShellSetupResponse,
+    async_trait,
 };
 
 /// Authenticated HTTP/WS client for Guest `ntscvm-agent` (`127.0.0.1:<agent_port>` -> `:7700`).
@@ -320,6 +321,22 @@ impl AgentTransport for AgentClient {
         Self::decode_response(resp).await
     }
 
+    async fn search_packages(&self, query: &str, limit: u16) -> CoreResult<PackageSearchResponse> {
+        let clamped = limit.clamp(1, 50).to_string();
+        let resp = self
+            .http
+            .get(self.endpoint("/v1/packages/search"))
+            .query(&[("q", query), ("limit", clamped.as_str())])
+            .timeout(Duration::from_secs(45))
+            .send()
+            .await
+            .map_err(|e| CoreError::AgentError {
+                status: None,
+                message: e.to_string(),
+            })?;
+        Self::decode_response(resp).await
+    }
+
     async fn install_packages(
         &self,
         req: &PackageInstallRequest,
@@ -329,6 +346,43 @@ impl AgentTransport for AgentClient {
             .post(self.endpoint("/v1/packages/install"))
             .timeout(Duration::from_secs(600))
             .json(req)
+            .send()
+            .await
+            .map_err(|e| CoreError::AgentError {
+                status: None,
+                message: e.to_string(),
+            })?;
+        Self::decode_response(resp).await
+    }
+
+    async fn set_root_password(&self, password: &str) -> CoreResult<()> {
+        let resp = self
+            .http
+            .post(self.endpoint("/v1/credentials/root"))
+            .timeout(Duration::from_secs(15))
+            .json(&serde_json::json!({ "password": password }))
+            .send()
+            .await
+            .map_err(|e| CoreError::AgentError {
+                status: None,
+                message: e.to_string(),
+            })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(CoreError::AgentError {
+                status: Some(status.as_u16()),
+                message: text,
+            });
+        }
+        Ok(())
+    }
+
+    async fn setup_zsh_shell(&self) -> CoreResult<ShellSetupResponse> {
+        let resp = self
+            .http
+            .post(self.endpoint("/v1/shell/setup-zsh"))
+            .timeout(Duration::from_secs(180))
             .send()
             .await
             .map_err(|e| CoreError::AgentError {

@@ -8,7 +8,6 @@ import {
   Monitor,
   Moon,
   PanelLeftClose,
-  PanelLeftOpen,
   Plus,
   Rocket,
   Settings,
@@ -60,8 +59,10 @@ interface SidebarProps {
   onSelect: (p: PageId) => void;
   vmState: VmState;
   instances: VmInstance[];
+  instanceStates?: Record<string, VmState>;
   activeInstanceId: string;
   accel?: AccelMode;
+  deployActiveCount?: number;
   onSwitchInstance: (id: string) => void;
   onNewInstance: () => void;
   collapsed: boolean;
@@ -80,8 +81,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
     onSelect,
     vmState,
     instances,
+    instanceStates,
     activeInstanceId,
     accel,
+    deployActiveCount = 0,
     onSwitchInstance,
     onNewInstance,
     collapsed,
@@ -96,12 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
     const { t } = useTranslation();
     const dotCls = STATUS_DOT[vmState] ?? '';
     const activeId = activeInstanceId || instances[0]?.id || 'default';
-    const busyVm =
-      vmState === 'Running' ||
-      vmState === 'Starting' ||
-      vmState === 'Stopping' ||
-      vmState === 'Downloading' ||
-      vmState === 'Resetting';
+    const busyVm = vmState === 'Downloading' || vmState === 'Resetting';
 
     useEffect(() => {
       if (!mobileOpen) return;
@@ -120,13 +118,26 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
       onCloseMobile();
     };
 
+    const runningCount = useMemo(
+      () =>
+        instanceStates
+          ? Object.values(instanceStates).filter((s) => s === 'Running').length
+          : vmState === 'Running'
+          ? 1
+          : 0,
+      [instanceStates, vmState]
+    );
+
     const instanceOptions = useMemo(
       () =>
         instances.map((inst) => ({
           id: inst.id,
-          label: inst.name,
+          label:
+            instances.length > 1 && instanceStates?.[inst.id] === 'Running'
+              ? `● ${inst.name}`
+              : inst.name,
         })),
-      [instances]
+      [instances, instanceStates]
     );
 
     return (
@@ -144,10 +155,12 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
         >
           <div className="sidebar-header">
             <div className="brand-group">
-              <div className="brand-mark brand-mark-sm">
-                <BrandLogo size="sm" />
+              <div className="rail-icon">
+                <div className="brand-mark brand-mark-sm">
+                  <BrandLogo size="sm" />
+                </div>
               </div>
-              <div className="brand-text" style={{ minWidth: 0 }}>
+              <div className="rail-label" style={{ minWidth: 0 }}>
                 <div className="brand-name">{t('app.name')}</div>
                 <div className="brand-sub mono">{t('app.version')}</div>
               </div>
@@ -156,10 +169,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
               type="button"
               className="icon-btn square sidebar-collapse-btn"
               onClick={onToggleCollapse}
-              title={collapsed ? t('sidebar.expand') : t('sidebar.collapse')}
+              title={collapsed ? `${t('sidebar.expand')} (Ctrl+B)` : `${t('sidebar.collapse')} (Ctrl+B)`}
               aria-label={collapsed ? t('sidebar.expand') : t('sidebar.collapse')}
+              aria-expanded={!collapsed}
             >
-              {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+              <PanelLeftClose size={15} className="collapse-chevron" />
             </button>
             <button
               type="button"
@@ -171,42 +185,46 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
             </button>
           </div>
 
-          <div className="sidebar-instance-box">
-            <select
-              className="instance-select"
-              aria-label={t('instance.switchTitle')}
-              value={activeId}
-              disabled={busyVm || instanceOptions.length === 0}
-              title={busyVm ? t('instance.switchRunning') : t('instance.switchTitle')}
-              onChange={(e) => {
-                const id = e.target.value;
-                if (id && id !== activeId) {
-                  onSwitchInstance(id);
-                }
-              }}
-            >
-              {instanceOptions.length === 0 ? (
-                <option value="default">{t('instance.unnamed')}</option>
-              ) : (
-                instanceOptions.map((opt) => (
-                  <option key={opt.id} value={opt.id}>
-                    {opt.label}
-                  </option>
-                ))
-              )}
-            </select>
-            <button
-              type="button"
-              className="icon-btn square"
-              onClick={() => {
-                onNewInstance();
-                onCloseMobile();
-              }}
-              title={t('instance.newBtn')}
-              aria-label={t('instance.newBtn')}
-            >
-              <Plus size={14} />
-            </button>
+          <div className="sidebar-instance-fold">
+            <div className="sidebar-instance-fold-inner">
+              <div className="sidebar-instance-box">
+                <select
+                  className="instance-select"
+                  aria-label={t('instance.switchTitle')}
+                  value={activeId}
+                  disabled={busyVm || instanceOptions.length === 0}
+                  title={busyVm ? t('instance.switchRunning') : t('instance.switchTitle')}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    if (id && id !== activeId) {
+                      onSwitchInstance(id);
+                    }
+                  }}
+                >
+                  {instanceOptions.length === 0 ? (
+                    <option value="default">{t('instance.unnamed')}</option>
+                  ) : (
+                    instanceOptions.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <button
+                  type="button"
+                  className="icon-btn square"
+                  onClick={() => {
+                    onNewInstance();
+                    onCloseMobile();
+                  }}
+                  title={t('instance.newBtn')}
+                  aria-label={t('instance.newBtn')}
+                >
+                  <Plus size={14} />
+                </button>
+              </div>
+            </div>
           </div>
 
           <nav className="sidebar-nav">
@@ -221,10 +239,16 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                   data-tooltip={t(item.labelKey)}
                   aria-current={active ? 'page' : undefined}
                   onClick={() => handleNav(item.id)}
-                  title={collapsed ? t(item.labelKey) : undefined}
                 >
-                  <Icon size={16} />
-                  <span className="nav-label">{t(item.labelKey)}</span>
+                  <span className="rail-icon">
+                    <Icon size={16} />
+                  </span>
+                  <span className="rail-label">
+                    <span>{t(item.labelKey)}</span>
+                    {item.id === 'wizard' && deployActiveCount > 0 && (
+                      <span className="nav-count-badge mono">{deployActiveCount}</span>
+                    )}
+                  </span>
                 </button>
               );
             })}
@@ -240,10 +264,16 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                   data-tooltip={t(item.labelKey)}
                   aria-current={active ? 'page' : undefined}
                   onClick={() => handleNav(item.id)}
-                  title={collapsed ? t(item.labelKey) : undefined}
                 >
-                  <Icon size={16} />
-                  <span className="nav-label">{t(item.labelKey)}</span>
+                  <span className="rail-icon">
+                    <Icon size={16} />
+                  </span>
+                  <span className="rail-label">
+                    <span>{t(item.labelKey)}</span>
+                    {item.id === 'wizard' && deployActiveCount > 0 && (
+                      <span className="nav-count-badge mono">{deployActiveCount}</span>
+                    )}
+                  </span>
                 </button>
               );
             })}
@@ -253,7 +283,10 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
             <div className="status-pill">
               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
                 <span className={`status-dot${dotCls ? ` ${dotCls}` : ''}`} />
-                <span className="status-text-wrap">{t(`status.${vmState}`)}</span>
+                <span className="status-text-wrap">
+                  {t(`status.${vmState}`)}
+                  {runningCount > 1 ? ` (${runningCount})` : ''}
+                </span>
               </div>
               {accel && (
                 <span className="status-accel-wrap mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
@@ -267,6 +300,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                 className="icon-btn"
                 style={{ flex: 1 }}
                 onClick={onToggleTheme}
+                data-tooltip={theme === 'dark' ? t('sidebar.lightMode') : t('sidebar.darkMode')}
                 title={theme === 'dark' ? t('sidebar.lightMode') : t('sidebar.darkMode')}
                 aria-label={t('sidebar.toggleTheme')}
               >
@@ -278,6 +312,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                 className="icon-btn"
                 style={{ flex: 1 }}
                 onClick={onToggleLang}
+                data-tooltip={lang === 'zh-CN' ? 'Switch to English' : '切换中文'}
                 title={lang === 'zh-CN' ? 'Switch to English' : '切换中文'}
                 aria-label={t('sidebar.switchLang')}
               >
@@ -314,7 +349,7 @@ export const MobileTopbar: React.FC<MobileBarProps> = React.memo(
             onClick={onOpenMenu}
             aria-label={t('sidebar.openMenu')}
           >
-            <PanelLeftOpen size={16} />
+            <PanelLeftClose size={16} style={{ transform: 'rotate(180deg)' }} />
           </button>
           <span className="brand-name">{t('app.name')}</span>
         </div>

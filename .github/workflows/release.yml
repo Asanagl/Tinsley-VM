@@ -34,18 +34,23 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($tag)) {
             $tag = "${{ github.ref_name }}"
           }
+          $isPrerelease = ($tag -match '-')
           $ver = $tag.TrimStart("v")
-          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+          if ($ver -match '^(\d+\.\d+\.\d+)') {
+            $ver = $Matches[1]
+          } else {
             $ver = (node -e "console.log(require('./app/ui/package.json').version)").Trim()
             if ([string]::IsNullOrWhiteSpace($tag) -or $tag -eq "main") {
               $tag = "v$ver"
             }
           }
           $ver4 = "$ver.0"
+          $preStr = if ($isPrerelease) { "true" } else { "false" }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "ver4=$ver4" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Resolved tag=$tag ver=$ver ver4=$ver4"
+          "is_prerelease=$preStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved tag=$tag ver=$ver ver4=$ver4 is_prerelease=$preStr"
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -119,7 +124,7 @@ jobs:
           $targets = @(
             "target/release/ntscvm.exe",
             "app/src-tauri/target/release/ntscvm-cage-tauri.exe",
-            "app/src-tauri/target/release/bundle/nsis/NtscVM-Cage_${{ steps.ver.outputs.ver }}_x64-setup.exe"
+            "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_${{ steps.ver.outputs.ver }}_x64-setup.exe"
           ) | Where-Object { Test-Path $_ }
           foreach ($t in $targets) {
             Write-Host "Signing $t"
@@ -139,25 +144,26 @@ jobs:
         run: |
           $ver = "${{ steps.ver.outputs.ver }}"
           $tag = "${{ steps.ver.outputs.tag }}"
+          $isPrerelease = "${{ steps.ver.outputs.is_prerelease }}" -eq "true"
           $repo = "${{ github.repository }}"
           $stage = "dist-release"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
-          $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/NtscVM-Cage_${ver}_x64-setup.exe"
-          $portable = Get-Item "target/bundle/portable/NtscVM-Cage_v${ver}_x64-portable.zip"
-          $msix = Get-Item "target/bundle/msix/NtscVM-Cage_${ver}_x64.msix"
+          $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_*_x64-setup.exe" | Select-Object -First 1
+          $portable = Get-Item "target/bundle/portable/Tinsley-VM_v${ver}_x64-portable.zip"
+          $msix = Get-Item "target/bundle/msix/Tinsley-VM_${ver}_x64.msix"
           $qemu = Get-Item "target/bundle/qemu-windows-amd64-*.zip" | Select-Object -First 1
           $manifest = Get-Item "images-manifest.json"
 
           $files = @($nsis, $portable, $msix, $qemu, $manifest)
           $sigPath = "$($nsis.FullName).sig"
-          if (Test-Path $sigPath) {
+          if ((Test-Path $sigPath) -and (-not $isPrerelease)) {
             $sigItem = Get-Item $sigPath
             $files += $sigItem
             $sigContent = (Get-Content $sigPath -Raw).Trim()
             $latestObj = [ordered]@{
               version = $ver
-              notes = "NtscVM-Cage $tag"
+              notes = "Tinsley-VM $tag"
               pub_date = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
               platforms = [ordered]@{
                 "windows-x86_64" = [ordered]@{
@@ -185,7 +191,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ntscvm-cage-${{ steps.ver.outputs.tag }}-windows-x64
+          name: tinsley-vm-${{ steps.ver.outputs.tag }}-windows-x64
           path: dist-release/*
           if-no-files-found: error
 
@@ -195,6 +201,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = "${{ steps.ver.outputs.tag }}"
+          $isPrerelease = "${{ steps.ver.outputs.is_prerelease }}" -eq "true"
           $overwrite = "${{ inputs.overwrite_release }}" -eq "true"
           $files = Get-ChildItem "dist-release" -File | ForEach-Object { $_.FullName }
 
@@ -211,7 +218,11 @@ jobs:
           }
 
           if (-not $exists) {
-            gh release create $tag @files --title "NtscVM-Cage $tag" --generate-notes
+            if ($isPrerelease) {
+              gh release create $tag @files --title "Tinsley-VM $tag" --prerelease --generate-notes
+            } else {
+              gh release create $tag @files --title "Tinsley-VM $tag" --generate-notes
+            }
           } elseif ($overwrite) {
             gh release upload $tag @files --clobber
           } elseif ($existingCount -gt 0) {

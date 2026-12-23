@@ -1,4 +1,6 @@
-import type { AppSnapshot } from './types';
+import type { AppSnapshot, VmState } from './types';
+
+const EMPTY_INSTANCE_STATES: Record<string, VmState> = {};
 
 /**
  * Structural equality for plain JSON-like data (objects, arrays, primitives).
@@ -41,19 +43,46 @@ function keep<T>(prev: T, next: T): T {
  */
 export function reconcileSnapshot(prev: AppSnapshot | null, next: AppSnapshot): AppSnapshot {
   if (!prev) return next;
+  if (
+    typeof prev.seq === 'number' &&
+    typeof next.seq === 'number' &&
+    next.seq <= prev.seq
+  ) {
+    return prev;
+  }
   const config = keep(prev.config, next.config);
   const runtime = keep(prev.runtime, next.runtime);
   const health = keep(prev.health, next.health);
   const host = keep(prev.host ?? null, next.host ?? null);
   const install_drive = keep(prev.install_drive ?? null, next.install_drive ?? null);
+  const balloon = keep(prev.balloon ?? null, next.balloon ?? null);
+  const instance_states = keep(
+    prev.instance_states ?? EMPTY_INSTANCE_STATES,
+    next.instance_states ?? EMPTY_INSTANCE_STATES
+  );
+  const push_active = next.push_active ?? false;
+  const prevPushActive = prev.push_active ?? false;
   if (
     config === prev.config &&
     runtime === prev.runtime &&
     health === prev.health &&
     host === (prev.host ?? null) &&
-    install_drive === (prev.install_drive ?? null)
+    install_drive === (prev.install_drive ?? null) &&
+    balloon === (prev.balloon ?? null) &&
+    instance_states === (prev.instance_states ?? EMPTY_INSTANCE_STATES) &&
+    push_active === prevPushActive
   ) {
     return prev;
   }
-  return { config, runtime, health, host, install_drive };
+  return {
+    config,
+    runtime,
+    health,
+    host,
+    install_drive,
+    balloon,
+    instance_states,
+    push_active,
+    seq: next.seq,
+  };
 }

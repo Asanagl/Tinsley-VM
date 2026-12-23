@@ -270,8 +270,134 @@ async def test_btrfs_subvolume_root_resize_and_agent_security_hardening(
         )
         assert r_exec_none.status == 200
 
-        # Simulate POSIX missing `ntsc` user -> must fail closed with 503 (never fall back to root)
+        # Simulate POSIX missing guest user -> must fail closed with 503 (never fall back to root)
         monkeypatch.setattr(app_mod, "_is_posix", lambda: True)
-        monkeypatch.setattr(app_mod, "get_ntsc_identity", lambda: None)
+        monkeypatch.setattr(app_mod, "get_guest_identity", lambda username="ntsc": None)
         r_fail_closed = await client.post("/v1/exec", headers=headers, json={"command": "id"})
         assert r_fail_closed.status == 503
+
+
+async def test_custom_packages_validation_search_and_http_endpoints(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import pytest
+    import ntscvm_agent.app as app_mod
+    from ntscvm_agent.packages import install_toolkits, search_packages, validate_package_name
+
+    # Validation accepts valid names and rejects flags/shell metacharacters/traversal
+    for ok_name in ("g++", "python3.12", "libssl-dev", "Thunar", "htop"):
+        assert validate_package_name(ok_name) == ok_name
+    for bad_name in ("", "-o", "--force", "foo;rm", "../foo", "a b", "x" * 129):
+        with pytest.raises(ValueError):
+            validate_package_name(bad_name)
+
+    # Custom-only install passes `--` separator and configures wireshark if requested
+    calls: list[list[str]] = []
+
+    async def fake_apt_install(cmd: list[str]) -> tuple[int, str, str]:
+        calls.append(cmd)
+        return 0, "ok", ""
+
+    res_inst = await install_toolkits(
+        [],
+        packages=["htop", "ripgrep", "htop"],
+        distro_id="debian13",
+        run_cmd=fake_apt_install,
+        os_release_path=tmp_path / "missing",
+        cfg=RuntimeConfig(agent_token="tok", home_root=tmp_path, guest_username="alice"),
+    )
+    assert res_inst["exit_code"] == 0
+    assert res_inst["installed"] == ["htop", "ripgrep"]
+    install_cmd = next(c for c in calls if "install" in c)
+    assert "--" in install_cmd
+    sep_idx = install_cmd.index("--")
+    assert install_cmd[sep_idx + 1 :] == ["htop", "ripgrep"]
+
+    # Search apt-cache output and cross-check installed status
+    async def fake_apt_search(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[0] == "apt-cache":
+            return (
+                0,
+                "htop-extra - extra widgets\nhtop - interactive processes viewer\n",
+                "",
+            )
+        if cmd[0] == "dpkg-query":
+            return 0, "htop\tinstall ok installed\n", ""
+        return 0, "", ""
+
+    sr_apt = await search_packages(
+        "htop",
+        limit=10,
+        distro_id="debian13",
+        run_cmd=fake_apt_search,
+        os_release_path=tmp_path / "missing",
+    )
+    assert sr_apt["pkg_manager"] == "apt"
+    assert sr_apt["results"][0] == {
+        "name": "htop",
+        "summary": "interactive processes viewer",
+        "installed": True,
+    }
+    assert sr_apt["results"][1]["installed"] is False
+
+    # Search dnf output strips arch suffix
+    async def fake_dnf_search(cmd: list[str]) -> tuple[int, str, str]:
+        if cmd[0] == "dnf":
+            return (
+                0,
+                "=== Name Exactly Matched: htop ===\nhtop.x86_64 : Interactive process viewer\n",
+                "",
+            )
+        if cmd[0] == "rpm":
+            return 0, "bash\n", ""
+        return 0, "", ""
+
+    sr_dnf = await search_packages(
+        "htop",
+        distro_id="fedora42",
+        run_cmd=fake_dnf_search,
+        os_release_path=tmp_path / "missing",
+    )
+    assert sr_dnf["pkg_manager"] == "dnf"
+    assert sr_dnf["results"][0]["name"] == "htop"
+    assert sr_dnf["results"][0]["installed"] is False
+
+    # HTTP endpoints enforce auth & validation
+    async def fake_search_ep(**kwargs):
+        return {
+            "distro": "debian13",
+            "pkg_manager": "apt",
+            "query": kwargs["query"],
+            "results": [{"name": "htop", "summary": "viewer", "installed": False}],
+        }
+
+    async def fake_install_ep(**kwargs):
+        return {
+            "exit_code": 0,
+            "installed": kwargs.get("packages") or [],
+            "skipped": [],
+            "log": "ok",
+        }
+
+    monkeypatch.setattr(app_mod, "search_packages", fake_search_ep)
+    monkeypatch.setattr(app_mod, "install_toolkits", fake_install_ep)
+    app = create_app(RuntimeConfig(agent_token="tok", home_root=tmp_path, distro="debian13"))
+    async with TestClient(TestServer(app)) as client:
+        headers = {"Authorization": "Bearer tok"}
+        assert (await client.get("/v1/packages/search?q=htop")).status == 401
+        assert (await client.get("/v1/packages/search?q=", headers=headers)).status == 400
+        ok_s = await client.get("/v1/packages/search?q=htop&limit=5", headers=headers)
+        assert ok_s.status == 200
+        assert (await ok_s.json())["results"][0]["name"] == "htop"
+
+        assert (
+            await client.post("/v1/packages/install", headers=headers, json={})
+        ).status == 400
+        ok_i = await client.post(
+            "/v1/packages/install",
+            headers=headers,
+            json={"toolkits": [], "packages": ["htop"]},
+        )
+        assert ok_i.status == 200
+        assert (await ok_i.json())["installed"] == ["htop"]

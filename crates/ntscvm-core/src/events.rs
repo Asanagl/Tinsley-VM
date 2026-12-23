@@ -60,7 +60,7 @@ fn redaction_rules() -> &'static [(Regex, &'static str)] {
             ),
             (
                 Regex::new(
-                    r#"(?i)(\\?"(?:agent_token|vnc_password|rdp_password|token|password)\\?"\s*:\s*\\?")[^"\\]*(\\?")"#,
+                    r#"(?i)(\\?"(?:agent_token|vnc_password|rdp_password|root_password|token|password)\\?"\s*:\s*\\?")[^"\\]*(\\?")"#,
                 )
                 .unwrap(),
                 "${1}[REDACTED]${2}",
@@ -111,6 +111,11 @@ fn collect_active_secret_literals(paths: &AppPaths) -> Vec<String> {
         if !store.rdp_password.is_empty() {
             secrets.push(store.rdp_password);
         }
+        for pw in store.instance_root_passwords.into_values() {
+            if !pw.is_empty() {
+                secrets.push(pw);
+            }
+        }
     }
     for vm_dir in paths.all_instance_vm_dirs_any() {
         let rt_file = vm_dir.join("runtime.json");
@@ -134,6 +139,11 @@ fn collect_active_secret_literals(paths: &AppPaths) -> Vec<String> {
                 secrets.push(p);
             }
             if let Some(p) = fw.rdp_password
+                && !p.is_empty()
+            {
+                secrets.push(p);
+            }
+            if let Some(p) = fw.root_password
                 && !p.is_empty()
             {
                 secrets.push(p);
@@ -299,7 +309,7 @@ mod tests {
         // Populate sensitive files that MUST NOT appear in the bundle.
         fs::write(
             paths.secrets_file(),
-            r#"{"vnc_password":"SUPER_SECRET_VNC","rdp_password":"SUPER_SECRET_RDP"}"#,
+            r#"{"vnc_password":"SUPER_SECRET_VNC","rdp_password":"SUPER_SECRET_RDP","instance_root_passwords":{"k1":"SUPER_SECRET_ROOT"}}"#,
         )
         .unwrap();
         fs::write(
@@ -317,7 +327,7 @@ mod tests {
         let rt = RuntimeState {
             agent_token: Some("abc123deadbeef9999".into()),
             error_message: Some(
-                "failed calling ws://127.0.0.1:7700/v1/pty?token=ERR_QUERY_SECRET with SUPER_SECRET_VNC".into(),
+                "failed calling ws://127.0.0.1:7700/v1/pty?token=ERR_QUERY_SECRET with SUPER_SECRET_VNC and SUPER_SECRET_ROOT".into(),
             ),
             ..Default::default()
         };
@@ -350,6 +360,7 @@ mod tests {
             assert!(!content.contains("xyz987654321"));
             assert!(!content.contains("SUPER_SECRET_VNC"));
             assert!(!content.contains("SUPER_SECRET_RDP"));
+            assert!(!content.contains("SUPER_SECRET_ROOT"));
             assert!(!content.contains("FWCFG_SECRET_TOKEN"));
             assert!(!content.contains("ERR_QUERY_SECRET"));
             assert!(!content.contains("ESCAPED_JSON_SECRET"));

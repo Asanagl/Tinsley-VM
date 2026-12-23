@@ -12,20 +12,24 @@ import {
 import type { AppSnapshot, FileEntry } from '../lib/types';
 import { bytesToBase64 } from '../lib/encoding';
 import { formatBytes, ipc } from '../lib/ipc';
+import { useToast } from '../hooks/useToast';
 
 interface FilesPageProps {
   snapshot: AppSnapshot;
 }
 
-const ROOT_DIR = '/home/ntsc';
-
 export const FilesPage: React.FC<FilesPageProps> = React.memo(({ snapshot }) => {
   const { t } = useTranslation();
+  const toast = useToast();
   const running = snapshot.runtime.state === 'Running';
   const activeInstanceId =
     snapshot.config.active_instance_id ?? snapshot.runtime.instance_id ?? 'default';
+  const activeInstance =
+    snapshot.config.instances?.find((i) => i.id === activeInstanceId) ??
+    snapshot.config.instances?.[0];
+  const rootDir = `/home/${activeInstance?.guest_username || 'ntsc'}`;
 
-  const [dirPath, setDirPath] = useState(ROOT_DIR);
+  const [dirPath, setDirPath] = useState(rootDir);
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [transferBusy, setTransferBusy] = useState(false);
@@ -59,11 +63,11 @@ export const FilesPage: React.FC<FilesPageProps> = React.memo(({ snapshot }) => 
 
   useEffect(() => {
     reqSeqRef.current++;
-    setDirPath(ROOT_DIR);
+    setDirPath(rootDir);
     setEntries([]);
     setNotice(null);
     setErrorMsg(null);
-  }, [activeInstanceId, running]);
+  }, [activeInstanceId, rootDir, running]);
 
   useEffect(() => {
     if (running) {
@@ -80,7 +84,11 @@ export const FilesPage: React.FC<FilesPageProps> = React.memo(({ snapshot }) => 
       for (const f of Array.from(fileList)) {
         const buf = await f.arrayBuffer();
         const b64 = bytesToBase64(new Uint8Array(buf));
-        await ipc.uploadFile(dirPath, f.name, b64);
+        await toast.track(
+          t('toast.uploadingFiles'),
+          () => ipc.uploadFile(dirPath, f.name, b64),
+          { success: t('files.uploadOk', { name: f.name }) }
+        );
         setNotice(t('files.uploadOk', { name: f.name }));
       }
       await loadDir(dirPath);
@@ -103,7 +111,11 @@ export const FilesPage: React.FC<FilesPageProps> = React.memo(({ snapshot }) => 
         if (!picked) return;
         destPath = picked;
       }
-      const res = await ipc.downloadFile(entry.path, destPath);
+      const res = await toast.track(
+        t('toast.downloadingFile'),
+        () => ipc.downloadFile(entry.path, destPath),
+        { success: (r) => t('files.downloadOk', { path: r.host_path }) }
+      );
       setNotice(t('files.downloadOk', { path: res.host_path }));
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -113,11 +125,11 @@ export const FilesPage: React.FC<FilesPageProps> = React.memo(({ snapshot }) => 
   };
 
   const handleGoUp = () => {
-    if (dirPath === ROOT_DIR || dirPath === '/') return;
+    if (dirPath === rootDir || dirPath === '/') return;
     const parts = dirPath.replace(/\/+$/, '').split('/');
     parts.pop();
     const parent = parts.join('/') || '/';
-    setDirPath(parent.startsWith(ROOT_DIR) ? parent : ROOT_DIR);
+    setDirPath(parent.startsWith(rootDir) ? parent : rootDir);
   };
 
   return (
@@ -130,7 +142,7 @@ export const FilesPage: React.FC<FilesPageProps> = React.memo(({ snapshot }) => 
               type="button"
               className="btn btn-sm"
               onClick={handleGoUp}
-              disabled={dirPath === ROOT_DIR || loading || transferBusy}
+              disabled={dirPath === rootDir || loading || transferBusy}
             >
               <ArrowUp size={13} />
               <span>{t('files.upBtn')}</span>

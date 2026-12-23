@@ -6,7 +6,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::arch::{CoreError, CoreResult, DistroId, SLIRP_HOST_GATEWAY_IP, ToolkitId};
+use crate::arch::{
+    CoreError, CoreResult, DistroId, SLIRP_HOST_GATEWAY_IP, ToolkitId,
+    normalize_and_validate_packages,
+};
 
 /// Embedded `guest/agent` files so NoCloud provisioning has zero external asset dependencies
 /// across CLI, Portable, NSIS, and MSIX distributions.
@@ -38,6 +41,10 @@ pub const EMBEDDED_AGENT_FILES: &[(&str, &str)] = &[
     (
         "capture.py",
         include_str!("../../../guest/agent/ntscvm_agent/capture.py"),
+    ),
+    (
+        "channel.py",
+        include_str!("../../../guest/agent/ntscvm_agent/channel.py"),
     ),
     (
         "config.py",
@@ -74,7 +81,195 @@ pub const EMBEDDED_AGENT_SERVICE: &str =
 
 /// Revision stamped into `/var/lib/ntscvm/agent-rev` so already-provisioned VMs
 /// can seamlessly hot-sync updated embedded agent files on boot without re-provisioning.
-pub const EMBEDDED_AGENT_REV: &str = "0.2.0-r2";
+pub const EMBEDDED_AGENT_REV: &str = "0.3.0-r6";
+
+/// Crafted offline-safe `~/.zshrc` written to `/etc/skel/.zshrc`, `/root/.zshrc`, and user home.
+pub const DEFAULT_ZSHRC_CONTENT: &str = r#"# >>> tinsley-vm-zshrc v1
+# Crafted interactive Zsh profile for Tinsley-VM (offline-safe, zero Nerd Font required)
+[[ -o interactive ]] || return
+
+HISTFILE="${HOME}/.zsh_history"
+HISTSIZE=20000
+SAVEHIST=20000
+setopt APPEND_HISTORY SHARE_HISTORY EXTENDED_HISTORY
+setopt HIST_IGNORE_ALL_DUPS HIST_IGNORE_SPACE HIST_REDUCE_BLANKS HIST_VERIFY
+
+setopt AUTO_CD AUTO_PUSHD PUSHD_IGNORE_DUPS PUSHD_SILENT
+setopt INTERACTIVE_COMMENTS EXTENDED_GLOB NO_BEEP COMPLETE_IN_WORD ALWAYS_TO_END
+
+mkdir -p "${HOME}/.cache/zsh" 2>/dev/null || true
+zmodload zsh/complist
+autoload -Uz compinit vcs_info up-line-or-beginning-search down-line-or-beginning-search
+compinit -d "${HOME}/.cache/zsh/zcompdump"
+zstyle ':completion:*' use-cache on
+zstyle ':completion:*' cache-path "${HOME}/.cache/zsh/zcompcache"
+zstyle ':completion:*' menu select
+zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'r:|[._-]=* r:|=*' 'l:|=* r:|=*'
+zstyle ':completion:*' group-name ''
+zstyle ':completion:*:descriptions' format '%F{blue}-- %d --%f'
+zstyle ':completion:*:warnings' format '%F{yellow}no matches for: %d%f'
+zstyle ':completion:*:sudo:*' command-path /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin
+if command -v dircolors >/dev/null 2>&1; then
+  eval "$(dircolors -b 2>/dev/null)" || true
+  zstyle ':completion:*' list-colors ${(s.:.)LS_COLORS}
+fi
+
+bindkey -e
+zle -N up-line-or-beginning-search
+zle -N down-line-or-beginning-search
+bindkey '^[[A' up-line-or-beginning-search
+bindkey '^[[B' down-line-or-beginning-search
+bindkey '^[OA' up-line-or-beginning-search
+bindkey '^[OB' down-line-or-beginning-search
+bindkey '^[[H' beginning-of-line
+bindkey '^[[F' end-of-line
+bindkey '^[[1~' beginning-of-line
+bindkey '^[[4~' end-of-line
+bindkey '^[[3~' delete-char
+bindkey '^[[1;5C' forward-word
+bindkey '^[[1;5D' backward-word
+bindkey '^[[Z' reverse-menu-complete
+
+setopt PROMPT_SUBST
+zstyle ':vcs_info:*' enable git
+zstyle ':vcs_info:git:*' formats ' %F{magenta}%b%f'
+precmd() {
+  vcs_info
+  printf '\033]0;%s@%s: %s\007' "${USER}" "${HOST%%.*}" "${(%):-%~}"
+  printf '\033]7;file://%s%s\007' "${HOST}" "${PWD}"
+}
+PROMPT='%(?..%F{red}[%?]%f )%F{green}%n@%m%f %F{cyan}%~%f${vcs_info_msg_0_} %(!.%F{red}#%f.%F{blue}›%f) '
+
+alias ll='ls -alFh --color=auto'
+alias la='ls -AF --color=auto'
+alias l='ls -CF --color=auto'
+alias grep='grep --color=auto'
+alias ip='ip -color=auto'
+alias ..='cd ..'
+alias ...='cd ../..'
+alias ports='ss -tulpn'
+
+[[ -r /etc/profile.d/ntscvm-proxy.sh ]] && source /etc/profile.d/ntscvm-proxy.sh
+
+for _p in /usr/share/zsh-autosuggestions/zsh-autosuggestions.zsh /usr/share/zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh; do
+  if [[ -r "${_p}" ]]; then
+    ZSH_AUTOSUGGEST_STRATEGY=(history completion)
+    ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE='fg=244'
+    source "${_p}"
+    break
+  fi
+done
+for _f in /usr/share/doc/fzf/examples/key-bindings.zsh /usr/share/fzf/shell/key-bindings.zsh; do
+  [[ -r "${_f}" ]] && source "${_f}" && break
+done
+for _f in /usr/share/doc/fzf/examples/completion.zsh /usr/share/fzf/shell/completion.zsh; do
+  [[ -r "${_f}" ]] && source "${_f}" && break
+done
+for _s in /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh /usr/share/zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh; do
+  if [[ -r "${_s}" ]]; then
+    source "${_s}"
+    break
+  fi
+done
+unset _p _f _s
+"#;
+
+/// Marker file indicating safe v0.3.0 fast-boot trims have been applied inside the guest.
+pub const FASTBOOT_TRIM_MARKER: &str = "/var/lib/ntscvm/fastboot-v1";
+
+/// Idempotent safe boot-trim shell script applied during provisioning and as a one-shot
+/// migration for existing instances. Never disables `nginx` or any user service.
+pub const FASTBOOT_TRIM_SCRIPT: &str = r##"set -e
+mkdir -p /var/lib/ntscvm
+for unit in systemd-networkd-wait-online.service NetworkManager-wait-online.service; do
+  if systemctl list-unit-files "$unit" >/dev/null 2>&1; then
+    systemctl mask "$unit" >/dev/null 2>&1 || true
+  fi
+done
+for unit in grub-common.service e2scrub_reap.service unattended-upgrades.service systemd-pstore.service apt-daily.timer apt-daily-upgrade.timer man-db.timer e2scrub_all.timer; do
+  systemctl disable "$unit" >/dev/null 2>&1 || true
+done
+if [ -f /etc/fstab ] && awk '$1 !~ /^#/ && $2 == "/boot/efi" {found=1} END {exit !found}' /etc/fstab; then
+  if [ ! -f /etc/fstab.ntscvm.bak ]; then
+    cp -p /etc/fstab /etc/fstab.ntscvm.bak
+  fi
+  python3 - <<'PY'
+from pathlib import Path
+fstab = Path("/etc/fstab")
+lines = fstab.read_text(encoding="utf-8").splitlines(keepends=True)
+changed = False
+out = []
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        out.append(line)
+        continue
+    parts = stripped.split()
+    if len(parts) >= 4 and parts[1] == "/boot/efi":
+        opts = [o for o in parts[3].split(",") if o]
+        line_changed = False
+        for req in ("noauto", "x-systemd.automount"):
+            if req not in opts:
+                opts.append(req)
+                line_changed = True
+        while len(parts) < 6:
+            parts.append("0")
+            line_changed = True
+        if parts[4] != "0" or parts[5] != "0":
+            parts[4] = "0"
+            parts[5] = "0"
+            line_changed = True
+        if line_changed:
+            parts[3] = ",".join(opts)
+            out.append("\t".join(parts) + "\n")
+            changed = True
+        else:
+            out.append(line)
+    else:
+        out.append(line)
+if changed:
+    import os, stat
+    st = os.stat(fstab)
+    tmp = Path("/etc/fstab.ntscvm.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("".join(out))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, stat.S_IMODE(st.st_mode))
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, fstab)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+PY
+fi
+NETD_ON=0
+NM_ACTIVE=0
+if systemctl is-enabled systemd-networkd.service >/dev/null 2>&1; then
+  NETD_ON=1
+fi
+if systemctl is-active NetworkManager.service >/dev/null 2>&1 || systemctl is-enabled NetworkManager.service >/dev/null 2>&1; then
+  NM_ACTIVE=1
+fi
+if [ "$NETD_ON" -eq 1 ] && [ "$NM_ACTIVE" -eq 0 ] && [ ! -f /etc/systemd/network/05-ntscvm.network ]; then
+  mkdir -p /etc/systemd/network
+  cat <<'EOF' > /etc/systemd/network/05-ntscvm.network
+[Match]
+MACAddress=52:54:00:12:34:56
+
+[Network]
+Address=10.0.2.15/24
+Gateway=10.0.2.2
+DNS=10.0.2.3
+EOF
+fi
+printf '1\n' > /var/lib/ntscvm/fastboot-v1
+sync
+"##;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvisionProgressEvent {
@@ -88,8 +283,11 @@ pub struct ProvisionProgressEvent {
 pub struct NoCloudSeedSpec {
     pub instance_id: String,
     pub hostname: String,
+    pub guest_username: String,
+    pub root_password: String,
     pub distro: DistroId,
     pub toolkits: Vec<ToolkitId>,
+    pub custom_packages: Vec<String>,
     pub ssh_public_keys: Vec<String>,
     pub rdp_password: String,
     pub host_proxy_port: Option<u16>,
@@ -247,6 +445,10 @@ pub fn resolve_toolkit_packages(distro: DistroId, toolkits: &[ToolkitId]) -> Vec
     out
 }
 
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
 fn yaml_quote(s: &str) -> String {
     let cleaned: String = s
         .chars()
@@ -295,8 +497,8 @@ hostname: {hostname}
 manage_etc_hosts: true
 
 users:
-  - name: ntsc
-    gecos: NtscVM Lab User
+  - name: {guest_user}
+    gecos: Tinsley-VM Lab User
     shell: /bin/bash
     groups: {extra_groups}
     sudo: ALL=(ALL) NOPASSWD:ALL
@@ -387,6 +589,11 @@ write_files:
     content: |
       Defaults env_keep += "http_proxy https_proxy HTTP_PROXY HTTPS_PROXY no_proxy NO_PROXY"
 
+  - path: /etc/skel/.zshrc
+    permissions: '0644'
+    content: |
+{indented_zshrc}
+
 runcmd:
   - modprobe qemu_fw_cfg || true
   - python3 -c "import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler({{}})); data = opener.open('{seed_base}/provision.sh', timeout=30).read(); open('/tmp/ntscvm-provision.sh', 'wb').write(data)"
@@ -395,16 +602,26 @@ runcmd:
 
 power_state:
   mode: poweroff
-  message: "NtscVM-Cage cloud provisioning complete"
+  message: "Tinsley-VM cloud provisioning complete"
   timeout: 30
   condition: true
 "#,
         hostname = yaml_quote(&spec.hostname),
+        guest_user = yaml_quote(if spec.guest_username.trim().is_empty() {
+            "ntsc"
+        } else {
+            spec.guest_username.trim()
+        }),
         extra_groups = extra_groups,
         rdp_pw = yaml_quote(&spec.rdp_password),
         ssh_block = ssh_block,
         firefox_cmd = firefox_cmd,
         seed_base = seed_base,
+        indented_zshrc = DEFAULT_ZSHRC_CONTENT
+            .lines()
+            .map(|l| format!("      {l}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
     )
 }
 
@@ -423,14 +640,25 @@ pub fn render_provision_script(spec: &NoCloudSeedSpec, seed_port: u16, seed_toke
         .copied()
         .filter(|k| *k != ToolkitId::Desktop)
         .collect();
-    let core_pkgs_space = resolve_toolkit_packages(distro, &non_desktop_kits).join(" ");
+    let mut core_pkgs = resolve_toolkit_packages(distro, &non_desktop_kits);
+    let safe_custom = normalize_and_validate_packages(&spec.custom_packages).unwrap_or_default();
+    for pkg in &safe_custom {
+        if !core_pkgs.contains(pkg) {
+            core_pkgs.push(pkg.clone());
+        }
+    }
+    let core_pkgs_space = core_pkgs.join(" ");
     let has_desktop = spec.toolkits.contains(&ToolkitId::Desktop);
     let desktop_pkgs_space = if has_desktop {
         resolve_toolkit_packages(distro, &[ToolkitId::Desktop]).join(" ")
     } else {
         String::new()
     };
-    let has_wireshark_perms = has_desktop || spec.toolkits.contains(&ToolkitId::PacketSec);
+    let has_wireshark_perms = has_desktop
+        || spec.toolkits.contains(&ToolkitId::PacketSec)
+        || safe_custom
+            .iter()
+            .any(|p| matches!(p.as_str(), "wireshark" | "tshark" | "wireshark-cli"));
     let proxy_block = if let Some(port) = spec.host_proxy_port {
         format!(
             r#"export http_proxy="http://{SLIRP_HOST_GATEWAY_IP}:{port}"
@@ -624,7 +852,10 @@ EOF
 APT_PROV_OPTS=(-y --no-install-recommends -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -o Dpkg::Options::=--force-unsafe-io)
 echo "wireshark-common wireshark-common/install-setuid boolean true" | debconf-set-selections || true
 apt-get update
-apt-get install "${{APT_PROV_OPTS[@]}}" python3 python3-aiohttp openssh-server curl ca-certificates cloud-guest-utils e2fsprogs parted
+apt-get install "${{APT_PROV_OPTS[@]}}" python3 python3-aiohttp openssh-server curl ca-certificates cloud-guest-utils e2fsprogs parted zsh
+for P in zsh-autosuggestions zsh-syntax-highlighting fzf; do
+  apt-get install "${{APT_PROV_OPTS[@]}}" "$P" || true
+done
 if ! python3 -c "import aiohttp" 2>/dev/null; then
   apt-get install "${{APT_PROV_OPTS[@]}}" python3-pip
   pip3 install --break-system-packages aiohttp
@@ -632,9 +863,9 @@ fi
 python3 -c "import aiohttp"
 if [ -n "{core_pkgs_space}" ]; then
   report_progress 3 6 "toolkits" "Installing networking & security toolkits"
-  apt-get install "${{APT_PROV_OPTS[@]}}" {core_pkgs_space} || {{
+  apt-get install "${{APT_PROV_OPTS[@]}}" -- {core_pkgs_space} || {{
     for P in {core_pkgs_space}; do
-      apt-get install "${{APT_PROV_OPTS[@]}}" "$P" || true
+      apt-get install "${{APT_PROV_OPTS[@]}}" -- "$P" || true
     done
   }}
 fi
@@ -657,15 +888,18 @@ grep -q '^max_parallel_downloads=' /etc/dnf/dnf.conf 2>/dev/null || echo 'max_pa
 grep -q '^timeout=' /etc/dnf/dnf.conf 2>/dev/null || echo 'timeout=20' >> /etc/dnf/dnf.conf
 grep -q '^retries=' /etc/dnf/dnf.conf 2>/dev/null || echo 'retries=3' >> /etc/dnf/dnf.conf
 dnf makecache
-dnf install -y --allowerasing python3 python3-pip openssh-server ca-certificates cloud-utils-growpart e2fsprogs xfsprogs parted
+dnf install -y --allowerasing python3 python3-pip openssh-server ca-certificates cloud-utils-growpart e2fsprogs xfsprogs parted zsh
+for P in zsh-autosuggestions zsh-syntax-highlighting fzf; do
+  dnf install -y --allowerasing "$P" || true
+done
 dnf install -y --allowerasing python3-aiohttp || pip3 install aiohttp
 python3 -c "import aiohttp"
 systemctl enable sshd
 if [ -n "{core_pkgs_space}" ]; then
   report_progress 3 6 "toolkits" "Installing networking & security toolkits"
-  dnf install -y --allowerasing --skip-broken {core_pkgs_space} || {{
+  dnf install -y --allowerasing --skip-broken -- {core_pkgs_space} || {{
     for P in {core_pkgs_space}; do
-      dnf install -y --allowerasing "$P" || true
+      dnf install -y --allowerasing -- "$P" || true
     done
   }}
 fi
@@ -682,9 +916,24 @@ dnf clean all
         )
     };
 
+    let guest_user = if spec.guest_username.trim().is_empty() {
+        "ntsc"
+    } else {
+        spec.guest_username.trim()
+    };
+    let guest_user_sh = sh_quote(guest_user);
+    let root_pw_block = if spec.root_password.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "if command -v chpasswd >/dev/null 2>&1; then\n  printf 'root:%s\\n' {} | chpasswd\nfi\n",
+            sh_quote(&spec.root_password)
+        )
+    };
+
     let wireshark_perm_block = if has_wireshark_perms {
         r#"groupadd -f wireshark || true
-usermod -aG wireshark ntsc || true
+usermod -aG wireshark "$NTSCVM_USER" || true
 if [ -x /usr/bin/dumpcap ]; then
   chgrp wireshark /usr/bin/dumpcap || true
   chmod 750 /usr/bin/dumpcap || true
@@ -698,8 +947,8 @@ fi
     let desktop_finalize = if has_desktop {
         r#"systemctl disable xrdp || true
 systemctl disable xrdp-sesman || true
-mkdir -p /home/ntsc/Desktop
-cp -f /etc/skel/Desktop/*.desktop /home/ntsc/Desktop/ || true
+mkdir -p "/home/${NTSCVM_USER}/Desktop"
+cp -f /etc/skel/Desktop/*.desktop "/home/${NTSCVM_USER}/Desktop/" || true
 "#
     } else {
         ""
@@ -709,6 +958,7 @@ cp -f /etc/skel/Desktop/*.desktop /home/ntsc/Desktop/ || true
         r#"#!/usr/bin/env bash
 set -euo pipefail
 
+NTSCVM_USER={guest_user_sh}
 SEED_BASE="{seed_base}"
 report_progress() {{
   local step="$1"
@@ -776,18 +1026,28 @@ report_progress 2 6 "base" "Installing runtime prerequisites"
 {pkg_install_block}
 
 report_progress 5 6 "agent" "Installing ntscvm-agent control plane"
-mkdir -p /opt/ntscvm-agent/ntscvm_agent /var/lib/ntscvm /home/ntsc/captures
+mkdir -p /opt/ntscvm-agent/ntscvm_agent /var/lib/ntscvm "/home/${{NTSCVM_USER}}/captures"
 {agent_downloads}
 curl --noproxy '*' -fsSL "${{SEED_BASE}}/ntscvm-agent.service" -o /etc/systemd/system/ntscvm-agent.service
 test -s /opt/ntscvm-agent/ntscvm_agent/__main__.py
 systemctl daemon-reload
 systemctl enable ntscvm-agent.service
 
-{wireshark_perm_block}
+{root_pw_block}{wireshark_perm_block}
 {desktop_finalize}
-chown -R ntsc:ntsc /home/ntsc || true
+if [ -f /etc/skel/.zshrc ]; then
+  [ -f "/home/${{NTSCVM_USER}}/.zshrc" ] || cp -f /etc/skel/.zshrc "/home/${{NTSCVM_USER}}/.zshrc"
+  [ -f /root/.zshrc ] || cp -f /etc/skel/.zshrc /root/.zshrc
+fi
+mkdir -p "/home/${{NTSCVM_USER}}/.cache/zsh" /root/.cache/zsh || true
+ZSH_BIN=$(command -v zsh || true)
+if [ -n "$ZSH_BIN" ]; then
+  usermod -s "$ZSH_BIN" "$NTSCVM_USER" || true
+  usermod -s "$ZSH_BIN" root || true
+fi
+chown -R "${{NTSCVM_USER}}:${{NTSCVM_USER}}" "/home/${{NTSCVM_USER}}" || true
 if command -v restorecon >/dev/null 2>&1; then
-  restorecon -RF /home/ntsc || true
+  restorecon -RF "/home/${{NTSCVM_USER}}" || true
 fi
 
 report_progress 6 6 "finalize" "Configuring fast fw_cfg boot"
@@ -799,9 +1059,7 @@ for unit in cloud-init-local cloud-init cloud-init-main cloud-init-network cloud
 ConditionPathExists=!/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw
 EOF
 done
-for unit in systemd-networkd-wait-online.service NetworkManager-wait-online.service apt-daily.timer apt-daily-upgrade.timer man-db.timer e2scrub_all.timer; do
-  systemctl disable "$unit" >/dev/null 2>&1 || true
-done
+{fastboot_trim_block}
 if [ -d /etc/default/grub.d ] || [ -f /etc/default/grub ]; then
   mkdir -p /etc/default/grub.d
   cat <<'EOF' > /etc/default/grub.d/99-ntscvm-fastboot.cfg
@@ -818,16 +1076,20 @@ fi
 systemctl daemon-reload || true
 echo '{{"distro":"{distro}"}}' > /var/lib/ntscvm/provisioned.json
 printf '%s\n' '{agent_rev}' > /var/lib/ntscvm/agent-rev
+rm -f /tmp/ntscvm-provision.sh
 sync
 report_progress 6 6 "done" "Provisioning complete"
 "#,
+        guest_user_sh = guest_user_sh,
         seed_base = seed_base,
         proxy_block = proxy_block,
         mirror_setup = mirror_setup,
         pkg_install_block = pkg_install_block,
         agent_downloads = agent_downloads,
+        root_pw_block = root_pw_block,
         wireshark_perm_block = wireshark_perm_block,
         desktop_finalize = desktop_finalize,
+        fastboot_trim_block = FASTBOOT_TRIM_SCRIPT,
         distro = distro.as_str(),
         agent_rev = EMBEDDED_AGENT_REV,
     )
@@ -990,14 +1252,19 @@ mod tests {
         for distro in DistroId::ALL {
             let spec = NoCloudSeedSpec {
                 instance_id: format!("inst-{}", distro.as_str()),
-                hostname: "ntscvm-lab".into(),
+                hostname: "tinsley-vm-lab".into(),
+                guest_username: "tinsley-vm-lab".into(),
+                root_password: "secret-root-pw".into(),
                 distro,
                 toolkits: vec![ToolkitId::NetCore, ToolkitId::Desktop],
+                custom_packages: vec!["htop".into(), "ripgrep".into()],
                 ssh_public_keys: vec!["ssh-ed25519 AAAA test@host".into()],
                 rdp_password: "secret-rdp-pass".into(),
                 host_proxy_port: Some(7890),
             };
             let ud = render_nocloud_user_data(&spec, 18080, "tok123");
+            assert!(ud.contains("name: \"tinsley-vm-lab\""));
+            assert!(ud.contains("Tinsley-VM cloud provisioning complete"));
             assert!(ud.contains("ssh_pwauth: false"));
             assert!(ud.contains("ssh-ed25519 AAAA test@host"));
             assert!(!ud.contains("[wheel, wireshark]") && !ud.contains("[sudo, wireshark]"));
@@ -1018,6 +1285,20 @@ mod tests {
                 assert!(!script.contains("fonts-noto-cjk"));
             }
             assert!(!script.contains("cloud-init clean"));
+            assert!(script.contains("systemctl mask \"$unit\""));
+            assert!(script.contains("/etc/fstab.ntscvm.bak"));
+            assert!(script.contains("05-ntscvm.network"));
+            assert!(script.contains("MACAddress=52:54:00:12:34:56"));
+            assert!(!script.contains("disable nginx"));
+            assert!(script.contains("/var/lib/ntscvm/fastboot-v1"));
+            assert!(script.contains("NTSCVM_USER='tinsley-vm-lab'"));
+            assert!(script.contains("printf 'root:%s\\n' 'secret-root-pw' | chpasswd"));
+            assert!(script.contains("rm -f /tmp/ntscvm-provision.sh"));
+            assert!(ud.contains("/etc/skel/.zshrc"));
+            assert!(script.contains("zsh-autosuggestions"));
+            assert!(script.contains("usermod -s \"$ZSH_BIN\" \"$NTSCVM_USER\""));
+            assert!(script.contains("-- "));
+            assert!(script.contains("htop ripgrep"));
             assert!(script.contains(&format!(r#"{{"distro":"{}"}}"#, distro.as_str())));
         }
     }
@@ -1027,8 +1308,11 @@ mod tests {
         let spec = NoCloudSeedSpec {
             instance_id: "test-1".into(),
             hostname: "ntscvm".into(),
+            guest_username: "ntsc".into(),
+            root_password: "root-test-password".into(),
             distro: DistroId::Ubuntu2404,
             toolkits: vec![ToolkitId::NetCore],
+            custom_packages: vec![],
             ssh_public_keys: vec![],
             rdp_password: "1234567890123456".into(),
             host_proxy_port: None,

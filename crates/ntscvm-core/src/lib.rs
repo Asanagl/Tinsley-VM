@@ -1,6 +1,7 @@
 //! Core virtualization, QMP port forwarding, image downloader, diagnostics,
 //! and guest agent client for NtscVM-Cage.
 
+pub mod agent_channel;
 pub mod agent_client;
 pub mod arch;
 pub mod config;
@@ -10,6 +11,7 @@ pub mod downloader;
 pub mod events;
 pub mod host_metrics;
 pub mod job_object;
+pub mod lan_hub;
 pub mod lock;
 pub mod manager;
 pub mod paths;

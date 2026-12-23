@@ -24,13 +24,13 @@
           "name": "github-release",
           "priority": 1,
           "region": "global",
-          "url": "https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/debian13-base-0.1.0.qcow2"
+          "url": "https://github.com/Asanagl/Tinsley-VM/releases/download/v0.1.0/debian13-base-0.1.0.qcow2"
         },
         {
           "name": "ghproxy-cn",
           "priority": 2,
           "region": "cn",
-          "url": "https://gh-proxy.com/https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/debian13-base-0.1.0.qcow2"
+          "url": "https://gh-proxy.com/https://github.com/Asanagl/Tinsley-VM/releases/download/v0.1.0/debian13-base-0.1.0.qcow2"
         }
       ]
     },
@@ -55,13 +55,13 @@
           "name": "github-release",
           "priority": 1,
           "region": "global",
-          "url": "https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/debian13-desktop-0.1.0.qcow2"
+          "url": "https://github.com/Asanagl/Tinsley-VM/releases/download/v0.1.0/debian13-desktop-0.1.0.qcow2"
         },
         {
           "name": "ghproxy-cn",
           "priority": 2,
           "region": "cn",
-          "url": "https://gh-proxy.com/https://github.com/Asanagl/NtscVM-Cage/releases/download/v0.1.0/debian13-desktop-0.1.0.qcow2"
+          "url": "https://gh-proxy.com/https://github.com/Asanagl/Tinsley-VM/releases/download/v0.1.0/debian13-desktop-0.1.0.qcow2"
         }
       ]
     },

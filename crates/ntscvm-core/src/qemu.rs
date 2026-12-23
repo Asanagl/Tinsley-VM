@@ -9,6 +9,22 @@ use crate::arch::{
 use crate::config::atomic_write_json;
 use crate::paths::AppPaths;
 
+/// Direct kernel boot assets and kernel command line for bypassing BIOS/GRUB.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectBoot {
+    pub kernel: PathBuf,
+    pub initrd: PathBuf,
+    pub append: String,
+}
+
+/// Secondary NIC attached to the in-process localhost UDP L2 virtual switch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QemuLanNic {
+    pub hub_port: u16,
+    pub local_port: u16,
+    pub mac_address: String,
+}
+
 /// Strongly-typed QEMU x86_64 launch specification matching `plan.md` Section 7.1.
 #[derive(Debug, Clone)]
 pub struct QemuLaunchSpec {
@@ -22,8 +38,16 @@ pub struct QemuLaunchSpec {
     pub pid_file: PathBuf,
     pub qmp_port: u16,
     pub agent_port: u16,
+    pub agent_channel_port: u16,
     pub initial_forwards: Vec<PortForwardRule>,
     pub mac_address: String,
+    pub direct_boot: Option<DirectBoot>,
+    pub subnet_cidr: String,
+    pub gateway_ip: String,
+    pub dns_ip: String,
+    pub guest_ip: String,
+    pub restrict_outbound: bool,
+    pub lan_nic: Option<QemuLanNic>,
 }
 
 impl QemuLaunchSpec {
@@ -101,6 +125,17 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
         "menu=off,strict=on".to_string(),
         "-device".to_string(),
         "virtio-rng-pci".to_string(),
+        "-device".to_string(),
+        "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on".to_string(),
+        "-chardev".to_string(),
+        format!(
+            "socket,id=agent0,host=127.0.0.1,port={},server=on,wait=off",
+            spec.agent_channel_port
+        ),
+        "-device".to_string(),
+        "virtio-serial-pci,id=vser0".to_string(),
+        "-device".to_string(),
+        "virtserialport,chardev=agent0,name=org.ntscvm.agent".to_string(),
         "-drive".to_string(),
         format!(
             "if=virtio,file={},format=qcow2,discard=unmap",
@@ -113,14 +148,41 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
         ),
     ]);
 
+    let subnet = if spec.subnet_cidr.trim().is_empty() {
+        SLIRP_SUBNET_CIDR
+    } else {
+        spec.subnet_cidr.trim()
+    };
+    let gw = if spec.gateway_ip.trim().is_empty() {
+        SLIRP_HOST_GATEWAY_IP
+    } else {
+        spec.gateway_ip.trim()
+    };
+    let dns = if spec.dns_ip.trim().is_empty() {
+        SLIRP_DNS_IP
+    } else {
+        spec.dns_ip.trim()
+    };
+    let guest_ip = if spec.guest_ip.trim().is_empty() {
+        SLIRP_GUEST_IP
+    } else {
+        spec.guest_ip.trim()
+    };
+    let use_explicit_guest_ip = guest_ip != SLIRP_GUEST_IP;
+    let restrict_part = if spec.restrict_outbound {
+        ",restrict=on"
+    } else {
+        ""
+    };
+    let agent_fwd_target = if use_explicit_guest_ip { guest_ip } else { "" };
     let mut netdev = format!(
-        "user,id=net0,net={SLIRP_SUBNET_CIDR},host={SLIRP_HOST_GATEWAY_IP},dns={SLIRP_DNS_IP},dhcpstart={SLIRP_GUEST_IP},hostfwd=tcp:127.0.0.1:{}-:{GUEST_AGENT_PORT}",
+        "user,id=net0{restrict_part},net={subnet},host={gw},dns={dns},dhcpstart={guest_ip},hostfwd=tcp:127.0.0.1:{}-{agent_fwd_target}:{GUEST_AGENT_PORT}",
         spec.agent_port
     );
     for rule in &spec.initial_forwards {
         if rule.enabled {
             netdev.push(',');
-            netdev.push_str(&rule.to_qemu_hostfwd_arg());
+            netdev.push_str(&rule.to_qemu_hostfwd_arg_for(agent_fwd_target));
         }
     }
 
@@ -135,6 +197,21 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
         netdev,
         "-device".to_string(),
         format!("virtio-net-pci,netdev=net0,mac={mac}"),
+    ]);
+
+    if let Some(ref lan) = spec.lan_nic {
+        args.extend([
+            "-netdev".to_string(),
+            format!(
+                "socket,id=net1,udp=127.0.0.1:{},localaddr=127.0.0.1:{}",
+                lan.hub_port, lan.local_port
+            ),
+            "-device".to_string(),
+            format!("virtio-net-pci,netdev=net1,mac={}", lan.mac_address),
+        ]);
+    }
+
+    args.extend([
         "-fw_cfg".to_string(),
         format!(
             "name=opt/ntscvm/runtime,file={}",
@@ -147,6 +224,17 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
         "-pidfile".to_string(),
         spec.pid_file.display().to_string(),
     ]);
+
+    if let Some(ref db) = spec.direct_boot {
+        args.extend([
+            "-kernel".to_string(),
+            db.kernel.display().to_string(),
+            "-initrd".to_string(),
+            db.initrd.display().to_string(),
+            "-append".to_string(),
+            db.append.clone(),
+        ]);
+    }
 
     args
 }
@@ -592,6 +680,7 @@ mod tests {
             pid_file: PathBuf::from(r"C:\data\vm\qemu.pid"),
             qmp_port: 54120,
             agent_port: 54121,
+            agent_channel_port: 54123,
             initial_forwards: vec![PortForwardRule {
                 id: "pf-ssh".into(),
                 name: "SSH".into(),
@@ -603,6 +692,13 @@ mod tests {
                 enabled: true,
             }],
             mac_address: QemuLaunchSpec::DEFAULT_MAC.to_string(),
+            direct_boot: None,
+            subnet_cidr: String::new(),
+            gateway_ip: String::new(),
+            dns_ip: String::new(),
+            guest_ip: String::new(),
+            restrict_outbound: false,
+            lan_nic: None,
         };
 
         let args = build_qemu_args(&spec);
@@ -631,6 +727,14 @@ mod tests {
                 "menu=off,strict=on",
                 "-device",
                 "virtio-rng-pci",
+                "-device",
+                "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on",
+                "-chardev",
+                "socket,id=agent0,host=127.0.0.1,port=54123,server=on,wait=off",
+                "-device",
+                "virtio-serial-pci,id=vser0",
+                "-device",
+                "virtserialport,chardev=agent0,name=org.ntscvm.agent",
                 "-drive",
                 r"if=virtio,file=C:\data\vm\system.qcow2,format=qcow2,discard=unmap",
                 "-drive",
@@ -652,6 +756,57 @@ mod tests {
     }
 
     #[test]
+    fn qemu_args_direct_boot_appends_kernel_initrd_and_cmdline() {
+        let spec = QemuLaunchSpec {
+            accel: AccelMode::Whpx,
+            vcpus: 4,
+            memory_mb: 3072,
+            system_disk: PathBuf::from(r"C:\data\vm\system.qcow2"),
+            home_disk: PathBuf::from(r"C:\data\vm\home.qcow2"),
+            fw_cfg_path: PathBuf::from(r"C:\data\vm\fw_cfg.json"),
+            serial_log: PathBuf::from(r"C:\data\vm\serial.log"),
+            pid_file: PathBuf::from(r"C:\data\vm\qemu.pid"),
+            qmp_port: 54120,
+            agent_port: 54121,
+            agent_channel_port: 54123,
+            initial_forwards: vec![],
+            mac_address: QemuLaunchSpec::DEFAULT_MAC.to_string(),
+            direct_boot: Some(DirectBoot {
+                kernel: PathBuf::from(r"C:\data\vm\boot\vmlinuz"),
+                initrd: PathBuf::from(r"C:\data\vm\boot\initrd.img"),
+                append: "root=PARTUUID=fa6159d0 ro console=ttyS0,115200 quiet".to_string(),
+            }),
+            subnet_cidr: String::new(),
+            gateway_ip: String::new(),
+            dns_ip: String::new(),
+            guest_ip: String::new(),
+            restrict_outbound: false,
+            lan_nic: None,
+        };
+
+        let args = build_qemu_args(&spec);
+        let tail = &args[args.len() - 6..];
+        assert_eq!(
+            tail,
+            &[
+                "-kernel",
+                r"C:\data\vm\boot\vmlinuz",
+                "-initrd",
+                r"C:\data\vm\boot\initrd.img",
+                "-append",
+                "root=PARTUUID=fa6159d0 ro console=ttyS0,115200 quiet",
+            ]
+        );
+        assert!(args.iter().any(
+            |a| a == "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on"
+        ));
+        assert!(
+            args.iter()
+                .any(|a| a == "socket,id=agent0,host=127.0.0.1,port=54123,server=on,wait=off")
+        );
+    }
+
+    #[test]
     fn qemu_args_tcg_mode_omits_whpx() {
         let spec = QemuLaunchSpec {
             accel: AccelMode::Tcg,
@@ -664,12 +819,27 @@ mod tests {
             pid_file: PathBuf::from("qemu.pid"),
             qmp_port: 50000,
             agent_port: 50001,
+            agent_channel_port: 50002,
             initial_forwards: vec![],
             mac_address: QemuLaunchSpec::DEFAULT_MAC.to_string(),
+            direct_boot: None,
+            subnet_cidr: String::new(),
+            gateway_ip: String::new(),
+            dns_ip: String::new(),
+            guest_ip: String::new(),
+            restrict_outbound: false,
+            lan_nic: None,
         };
         let args = build_qemu_args(&spec);
         assert!(!args.iter().any(|a| a.contains("whpx")));
         assert!(args.iter().any(|a| a == "tcg"));
+        assert!(args.iter().any(
+            |a| a == "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on"
+        ));
+        assert!(
+            args.iter()
+                .any(|a| a == "virtserialport,chardev=agent0,name=org.ntscvm.agent")
+        );
     }
 
     #[test]
@@ -685,8 +855,16 @@ mod tests {
             pid_file: PathBuf::from("qemu.pid"),
             qmp_port: 50000,
             agent_port: 50001,
+            agent_channel_port: 50002,
             initial_forwards: vec![],
             mac_address: QemuLaunchSpec::DEFAULT_MAC.to_string(),
+            direct_boot: None,
+            subnet_cidr: String::new(),
+            gateway_ip: String::new(),
+            dns_ip: String::new(),
+            guest_ip: String::new(),
+            restrict_outbound: false,
+            lan_nic: None,
         };
         let args = build_qemu_args(&spec);
         assert!(args.iter().any(
@@ -712,11 +890,76 @@ mod tests {
             auto_apt_mirror: true,
             vnc_password: None,
             rdp_password: None,
+            guest_username: "ntsc".into(),
+            root_password: None,
             distro: crate::arch::DistroId::Debian13,
+            network: None,
         };
         let written = write_fw_cfg(&paths, &payload).unwrap();
         let parsed: FwCfgPayload =
             serde_json::from_str(&fs::read_to_string(written).unwrap()).unwrap();
         assert_eq!(parsed, payload);
+    }
+
+    #[test]
+    fn qemu_args_supports_custom_subnet_sandbox_and_lan_nic() {
+        let mut spec = QemuLaunchSpec {
+            accel: AccelMode::Whpx,
+            vcpus: 2,
+            memory_mb: 1536,
+            system_disk: PathBuf::from("system.qcow2"),
+            home_disk: PathBuf::from("home.qcow2"),
+            fw_cfg_path: PathBuf::from("fw_cfg.json"),
+            serial_log: PathBuf::from("serial.log"),
+            pid_file: PathBuf::from("qemu.pid"),
+            qmp_port: 50000,
+            agent_port: 50001,
+            agent_channel_port: 50002,
+            initial_forwards: vec![PortForwardRule {
+                id: "pf-web".into(),
+                name: "Web".into(),
+                protocol: Protocol::Tcp,
+                bind_addr: "127.0.0.1".into(),
+                host_port: 8080,
+                guest_port: 80,
+                auto_detected: false,
+                enabled: true,
+            }],
+            mac_address: "52:54:00:aa:bb:cc".into(),
+            direct_boot: None,
+            subnet_cidr: "192.168.50.0/24".into(),
+            gateway_ip: "192.168.50.2".into(),
+            dns_ip: "192.168.50.3".into(),
+            guest_ip: "192.168.50.20".into(),
+            restrict_outbound: false,
+            lan_nic: None,
+        };
+        let nat_args = build_qemu_args(&spec);
+        assert!(nat_args.iter().any(|a| {
+            a == "user,id=net0,net=192.168.50.0/24,host=192.168.50.2,dns=192.168.50.3,dhcpstart=192.168.50.20,hostfwd=tcp:127.0.0.1:50001-192.168.50.20:7700,hostfwd=tcp:127.0.0.1:8080-192.168.50.20:80"
+        }));
+
+        spec.restrict_outbound = true;
+        spec.lan_nic = Some(QemuLanNic {
+            hub_port: 24000,
+            local_port: 24001,
+            mac_address: "52:54:01:de:ad:be".into(),
+        });
+        let lan_args = build_qemu_args(&spec);
+        assert!(
+            lan_args
+                .iter()
+                .any(|a| a.starts_with("user,id=net0,restrict=on,net=192.168.50.0/24"))
+        );
+        assert!(
+            lan_args
+                .iter()
+                .any(|a| a == "socket,id=net1,udp=127.0.0.1:24000,localaddr=127.0.0.1:24001")
+        );
+        assert!(
+            lan_args
+                .iter()
+                .any(|a| a == "virtio-net-pci,netdev=net1,mac=52:54:01:de:ad:be")
+        );
     }
 }
