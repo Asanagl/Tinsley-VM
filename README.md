@@ -6,6 +6,16 @@ Windows x64 本地多发行版 Linux 网络与安全实验虚拟机（Tauri v2 �
 
 ---
 
+## 界面预览
+
+| 环境概览 · 浅色 | 部署向导 · 深色 |
+| :---: | :---: |
+| ![环境概览 · 浅色](docs/screenshots/overview-light.png) | ![部署向导 · 深色](docs/screenshots/wizard-dark.png) |
+| Web 终端 (Zsh) · 深色 | 端口转发与 Toast 反馈 · 深色 |
+| ![Web 终端 (Zsh) · 深色](docs/screenshots/terminal-dark.png) | ![端口转发与 Toast 反馈 · 深色](docs/screenshots/ports-dark.png) |
+
+---
+
 ## 核心能力
 
 - **五发行版自动装机与隔离存储**：`debian13` / `ubuntu2404` / `centos_stream9` / `fedora42` / `kali`。通过官方校验和拉取（支持直连/代理切换与 Range 断点续传）或离线导入镜像，本地 NoCloud HTTP 种子服务自动注入 Guest Agent 与工具包。每实例独占 `vm/<id>/{system,home}.qcow2`。

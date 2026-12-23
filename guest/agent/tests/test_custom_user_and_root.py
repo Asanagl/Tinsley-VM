@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import shutil
 from pathlib import Path
 
+import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from ntscvm_agent.app import create_app
+import ntscvm_agent.app as app_mod
 from ntscvm_agent.config import RuntimeConfig, sanitize_guest_username
 from ntscvm_agent.files import PathTraversalError, resolve_safe_path
 
@@ -43,13 +46,35 @@ def test_custom_guest_username_config_and_path_guard(tmp_path: Path) -> None:
         pass
 
 
-async def test_set_root_password_endpoint_auth_and_validation(tmp_path: Path) -> None:
+async def test_set_root_password_endpoint_auth_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorded: list[tuple[tuple[object, ...], bytes | None]] = []
+
+    class _FakeProc:
+        def __init__(self, args: tuple[object, ...]) -> None:
+            self._args = args
+            self.returncode = 0
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            recorded.append((self._args, input))
+            return (b"", b"")
+
+    async def _fake_exec(*args: object, **_kwargs: object) -> _FakeProc:
+        return _FakeProc(args)
+
+    monkeypatch.setattr(app_mod, "_is_posix", lambda: True)
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/sbin/chpasswd" if name == "chpasswd" else None
+    )
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
     cfg = RuntimeConfig(
         agent_token="secret-token-xyz",
         guest_username="tinsley-vm-kali-1",
         home_root=tmp_path,
     )
-    app = create_app(cfg, enable_channel=False)
+    app = app_mod.create_app(cfg, enable_channel=False)
     async with TestClient(TestServer(app)) as client:
         unauth = await client.post("/v1/credentials/root", json={"password": "ValidPassword1!"})
         assert unauth.status == 401
@@ -75,3 +100,4 @@ async def test_set_root_password_endpoint_auth_and_validation(tmp_path: Path) ->
         )
         assert ok.status == 200
         assert (await ok.json())["ok"] is True
+        assert recorded == [(("chpasswd",), b"root:StrongRootPassword!9\n")]
