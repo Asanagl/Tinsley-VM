@@ -5,6 +5,20 @@ All notable changes to **Tinsley-VM** (formerly NtscVM-Cage) will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-26
+
+Official GA release after multi-round independent code/security audits and full CI verification.
+
+### Added
+- **NSIS Prerequisite Check & Pre-GA Hardening (#5, #8)**: Native NSIS `nsDialogs` Prerequisite Check wizard page (`x64`, Windows Build `>= 19045`, free disk space `4/8 GiB`, WebView2, WHPX, optional `ssh.exe`/`wt.exe`, silent `/S` / `/P` / `/UPDATE` guard); fixed DKB extraction to respect custom `guest_username`, bounded `lan_hub` `mac_table` (`1024`) to unicast non-zero MACs, fixed UTF-8 Bearer token comparison (`401` on non-ASCII), serialized lazy `apt-get update` under `_INSTALL_LOCK`, and hardened `e2e-provision.yml` distro allowlist.
+- **Automatic GitHub Releases Update Checker (#6, #8)**: SemVer 2.0 comparator, HTTPS + GitHub host allowlist on initial requests and every redirect hop (`<= 8`), `.no_proxy()` with optional localhost proxy opt-in, fail-closed SHA-256 verification (`SHA256SUMS.txt` or GitHub `sha256:` digest) into `<data_dir>/updates/<tag>/`, stale dir cleanup, `UpdateInProgressGuard`, graceful `stop_all()` before installer launch, silent startup check, user decision modal (`Skip / View Details / Remind Later / Update Now`), sidebar `.nav-update-dot`, and Settings toggles.
+- **Desktop Themes, Multi-DE, Editable Presets & List Picker (#7, #8)**: Per-distro icon/theme/wallpaper/SVG packages (`desktop-base`, `ubuntu-wallpapers`, `yaru-theme-*`, `kali-themes`, `papirus-icon-theme`, `fedora-backgrounds`, `librsvg2-common`/`librsvg2`), non-destructive `ensure_desktop_defaults`, dynamic multi-DE switching (`XFCE4 / GNOME / KDE / MATE / LXQt`, `_ensure_xstartup` v2 + `~/.xsession`), Fedora/CentOS DNF catalog parity, canonical `CUSTOM_DE_PACKAGES` with automatic `ImageTier::Desktop` promotion & VNC/noVNC/xrdp bridge, 4 editable presets per distro (incl. Kali) persisted in `localStorage`, and full-viewport portaled `PackagePickerModal` (~70+ tools, custom package cap raised `64 → 128`).
+- **Release Pipeline & Sigstore Provenance (#11, #12)**: Added `actions/attest-build-provenance@v2` for automatic GitHub Sigstore build provenance attestations on all `dist-release/*` assets, plus optional 2-stage inner-before-outer signing hooks (`SignPath / Azure / PFX`, `--no-binary-patching`, signed-only MSIX gating, post-Authenticode `.sig` re-signing).
+
+### Changed
+- **Unified Tinsley-VM Naming (#9, #10)**: Removed all pre-0.3.0 legacy `ntsc`/`ntscvm`/`NtscVM-Cage` identifiers across crates (`tinsley-core`, `tinsley-cli`), binaries (`tinsley-vm.exe`, `tinsley.exe`), app identifier (`org.tinsley.vm`), data dir (`%USERPROFILE%\.tinsley-vm`), lock/mutex (`tinsley-vm.lock`, `Local\Tinsley-VM-`), virtio-serial channel (`org.tinsley.agent`), Tauri event scheme (`tinsley://`), guest agent (`tinsley_agent`, `tinsley-agent.service`, `EMBEDDED_AGENT_REV = "0.3.0-r11"`), all 15 `TINSLEY_*` env vars, workflows, manifests, and docs. Fixed `Host tinsley tinsley-vm` SSH config alias, deprecated unbootable `v0.1.0` prebuilt entries in `images-manifest.json`, switched `capture.py` to dynamic `guest_username`, and fixed `/home/tinsley/` prefix stripping in `agent_client.rs`.
+- **Uniform `0.3.0` Versioning & Release Docs (#13)**: Aligned `xtask/Cargo.toml` to `0.3.0`, removed pre-release / SignPath-pending banners from `README.md` and `docs/CODE_SIGNING.md`, and documented `SHA256SUMS.txt` + `gh attestation verify` as default GA verification.
+
 ## [0.3.0-beta.1] - 2026-12-23 (Unaudited Pre-Release)
 
 > Pre-release build published before final Claude Opus security/code audit; GA `v0.3.0` will follow once full audit sign-off completes. Repository renamed from `NtscVM-Cage` to `Tinsley-VM`.
