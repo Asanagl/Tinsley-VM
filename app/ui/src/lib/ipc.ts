@@ -35,6 +35,7 @@ import type {
   VmNetworkConfig,
   VmState,
 } from './types';
+import { DESKTOP_ENV_PACKAGE_SET } from './toolCatalog';
 
 declare global {
   interface Window {
@@ -337,6 +338,9 @@ let mockConfig: VmConfig = {
   fast_boot: true,
   close_to_tray: true,
   idle_reclaim: true,
+  auto_check_updates: true,
+  update_include_prereleases: false,
+  skipped_update_version: '',
   port_forwards: [
     {
       id: 'pf-http-8080',
@@ -926,7 +930,11 @@ export const ipc = {
     if (useProxy && proxyPort) {
       mockConfig.host_proxy_port = proxyPort;
     }
-    const tier: ImageTier = toolkits.includes('desktop') ? 'desktop' : 'base';
+    const tier: ImageTier =
+      toolkits.includes('desktop') ||
+      (customPackages ?? []).some((p) => DESKTOP_ENV_PACKAGE_SET.has(p))
+        ? 'desktop'
+        : 'base';
     const tempId = `${distro}-${Date.now()}`;
     const total = 480_000_000;
     const netDesc = useProxy && proxyPort ? `proxy http://127.0.0.1:${proxyPort}` : 'direct (no proxy)';
@@ -1639,7 +1647,10 @@ export const ipc = {
     for (const p of packages) {
       mockInstalledCustomPackages.add(p);
     }
-    if (toolkits.includes('desktop')) {
+    const installedDesktop =
+      toolkits.includes('desktop') ||
+      packages.some((p) => DESKTOP_ENV_PACKAGE_SET.has(p));
+    if (installedDesktop) {
       mockConfig.tier = 'desktop';
       mockConfig.instances = (mockConfig.instances ?? []).map((inst) =>
         inst.id === mockConfig.active_instance_id
@@ -1647,6 +1658,9 @@ export const ipc = {
               ...inst,
               tier: 'desktop',
               toolkits: Array.from(new Set([...inst.toolkits, ...toolkits])) as ToolkitId[],
+              custom_packages: Array.from(
+                new Set([...(inst.custom_packages ?? []), ...packages])
+              ),
             }
           : inst
       );
@@ -1747,16 +1761,52 @@ export const ipc = {
     return 'C:\\Users\\Student\\AppData\\Local\\Programs\\Tinsley-VM';
   },
 
-  async openReleasesPage(): Promise<void> {
+  async openReleasesPage(url?: string): Promise<void> {
     if (isTauriRuntime()) {
-      return tauriInvoke<void>('cmd_open_releases_page');
+      return tauriInvoke<void>('cmd_open_releases_page', url ? { url } : {});
     }
-    window.open('https://github.com/Asanagl/Tinsley-VM/releases', '_blank', 'noopener');
+    const target =
+      url && url.startsWith('https://github.com/Asanagl/Tinsley-VM/releases')
+        ? url
+        : 'https://github.com/Asanagl/Tinsley-VM/releases';
+    window.open(target, '_blank', 'noopener');
   },
 
-  async checkForUpdate(): Promise<UpdateCheckResult> {
+  async updateUpdateSettings(patch: {
+    auto_check_updates?: boolean;
+    update_include_prereleases?: boolean;
+    skipped_update_version?: string;
+  }): Promise<VmConfig> {
     if (isTauriRuntime()) {
-      return tauriInvoke<UpdateCheckResult>('cmd_check_update');
+      return tauriInvoke<VmConfig>('cmd_update_update_settings', {
+        autoCheckUpdates: patch.auto_check_updates,
+        updateIncludePrereleases: patch.update_include_prereleases,
+        skippedUpdateVersion: patch.skipped_update_version,
+      });
+    }
+    mockConfig = {
+      ...mockConfig,
+      ...(patch.auto_check_updates !== undefined
+        ? { auto_check_updates: patch.auto_check_updates }
+        : {}),
+      ...(patch.update_include_prereleases !== undefined
+        ? { update_include_prereleases: patch.update_include_prereleases }
+        : {}),
+      ...(patch.skipped_update_version !== undefined
+        ? { skipped_update_version: patch.skipped_update_version }
+        : {}),
+    };
+    return { ...mockConfig };
+  },
+
+  async checkForUpdate(opts?: { includePrereleases?: boolean }): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) {
+      return tauriInvoke<UpdateCheckResult>(
+        'cmd_check_update',
+        opts?.includePrereleases !== undefined
+          ? { includePrereleases: opts.includePrereleases }
+          : {}
+      );
     }
     const base: UpdateCheckResult = {
       status: 'up_to_date',
@@ -1765,9 +1815,63 @@ export const ipc = {
       notes: null,
       pub_date: null,
       releases_url: 'https://github.com/Asanagl/Tinsley-VM/releases',
+      release_url: null,
+      asset_name: null,
+      asset_size: null,
+      prerelease: false,
+      install_strategy: 'github_installer',
+      can_install: false,
       error: null,
     };
-    return mockUpdateCheckOverride ? { ...base, ...mockUpdateCheckOverride } : base;
+    const merged: UpdateCheckResult = mockUpdateCheckOverride
+      ? { ...base, ...mockUpdateCheckOverride }
+      : base;
+
+    if (
+      !mockUpdateCheckOverride &&
+      typeof window !== 'undefined' &&
+      window.location?.search
+    ) {
+      const params = new URLSearchParams(window.location.search);
+      const mockVer = params.get('mockUpdate')?.trim();
+      if (mockVer) {
+        return {
+          ...base,
+          status: 'available',
+          latest_version: mockVer,
+          notes:
+            `### Highlights\n` +
+            `- Added automatic GitHub Releases update checker with SHA-256 verification\n` +
+            `- Improved Direct Kernel Boot custom username handling\n` +
+            `- Hardened installer prerequisite checks and legacy migration cleanup`,
+          pub_date: '2026-12-26T00:00:00Z',
+          release_url: `https://github.com/Asanagl/Tinsley-VM/releases/tag/v${mockVer}`,
+          asset_name: `Tinsley-VM_${mockVer}_x64-setup.exe`,
+          asset_size: 31_803_392,
+          prerelease: mockVer.includes('-'),
+          install_strategy: 'github_installer',
+          can_install: true,
+        };
+      }
+    }
+
+    if (merged.status === 'available') {
+      const ver = merged.latest_version ?? '0.3.1';
+      return {
+        ...merged,
+        release_url:
+          mockUpdateCheckOverride?.release_url ??
+          `https://github.com/Asanagl/Tinsley-VM/releases/tag/v${ver}`,
+        asset_name:
+          mockUpdateCheckOverride?.asset_name ?? `Tinsley-VM_${ver}_x64-setup.exe`,
+        asset_size: mockUpdateCheckOverride?.asset_size ?? 31_803_392,
+        prerelease: mockUpdateCheckOverride?.prerelease ?? ver.includes('-'),
+        install_strategy:
+          mockUpdateCheckOverride?.install_strategy ?? 'github_installer',
+        can_install: mockUpdateCheckOverride?.can_install ?? true,
+      };
+    }
+    return merged;
   },
 
   async installUpdate(
@@ -1787,7 +1891,7 @@ export const ipc = {
         unlisten?.();
       }
     }
-    const total = 18_400_000;
+    const total = 31_803_392;
     for (const frac of [0.3, 0.7, 1.0]) {
       onProgress?.({
         phase: 'downloading',
@@ -1796,10 +1900,12 @@ export const ipc = {
       });
       await new Promise((r) => setTimeout(r, 70));
     }
+    onProgress?.({ phase: 'verifying', downloaded_bytes: total, total_bytes: total });
+    await new Promise((r) => setTimeout(r, 50));
     onProgress?.({ phase: 'installing', downloaded_bytes: total, total_bytes: total });
     await new Promise((r) => setTimeout(r, 60));
     return {
-      installed_version: mockUpdateCheckOverride?.latest_version ?? '0.2.1',
+      installed_version: mockUpdateCheckOverride?.latest_version ?? '0.3.1',
       restarting: true,
     };
   },

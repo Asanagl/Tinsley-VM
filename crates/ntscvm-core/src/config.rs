@@ -7,7 +7,7 @@ use rand::RngCore;
 
 use crate::arch::{
     CoreError, CoreResult, DistroId, ImageTier, PortForwardRule, ToolkitId, VmConfig, VmInstance,
-    VmNetworkConfig, validate_vm_network_config,
+    VmNetworkConfig, normalize_and_validate_guest_username, validate_vm_network_config,
 };
 use crate::paths::AppPaths;
 
@@ -183,6 +183,9 @@ pub fn validate_config(config: &VmConfig) -> CoreResult<()> {
                 inst.id
             )));
         }
+        if !inst.guest_username.trim().is_empty() {
+            normalize_and_validate_guest_username(&inst.guest_username)?;
+        }
         validate_vm_network_config(&inst.network)?;
     }
     for rule in &config.port_forwards {
@@ -193,6 +196,16 @@ pub fn validate_config(config: &VmConfig) -> CoreResult<()> {
                 rule.id
             )));
         }
+    }
+    if config.skipped_update_version.len() > 64
+        || config
+            .skipped_update_version
+            .chars()
+            .any(|c| c.is_control())
+    {
+        return Err(CoreError::ConfigError(
+            "skipped_update_version must be <= 64 chars with no control characters".to_string(),
+        ));
     }
     Ok(())
 }
@@ -426,10 +439,70 @@ mod tests {
         assert!(reloaded.close_to_tray);
         assert!(reloaded.idle_reclaim);
 
-        // Legacy v0.2.0 config without v0.3.0 performance fields must default all three to true
+        // Legacy v0.2.0 config without v0.3.0 performance/update fields must use safe defaults
         let legacy: VmConfig = serde_json::from_str(r#"{"vcpus":4,"memory_mb":3072}"#).unwrap();
         assert!(legacy.fast_boot);
         assert!(legacy.close_to_tray);
         assert!(legacy.idle_reclaim);
+        assert!(legacy.auto_check_updates);
+        assert!(!legacy.update_include_prereleases);
+        assert_eq!(legacy.skipped_update_version, "");
+
+        let mut bad_skip = VmConfig {
+            skipped_update_version: "0.3.1\n".into(),
+            ..VmConfig::default()
+        };
+        assert!(matches!(
+            validate_config(&bad_skip),
+            Err(CoreError::ConfigError(_))
+        ));
+        bad_skip.skipped_update_version = "a".repeat(65);
+        assert!(matches!(
+            validate_config(&bad_skip),
+            Err(CoreError::ConfigError(_))
+        ));
+    }
+
+    #[test]
+    fn validate_config_checks_instance_guest_username() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_data_dir(dir.path(), None);
+        let mut cfg = VmConfig::default();
+        normalize_config_instances(&mut cfg, &paths);
+        if cfg.instances.is_empty() {
+            cfg.instances.push(VmInstance {
+                id: "inst-1".into(),
+                name: "Kali".into(),
+                distro: DistroId::Kali,
+                tier: ImageTier::Desktop,
+                toolkits: vec![ToolkitId::NetCore],
+                custom_packages: vec![],
+                vcpus: 2,
+                memory_mb: 2048,
+                provisioned: true,
+                legacy_prebuilt: false,
+                created_at: String::new(),
+                guest_username: String::new(),
+                network: VmNetworkConfig::default(),
+            });
+        }
+
+        // Empty (legacy default), "ntsc", and custom Tinsley-VM username must be allowed
+        for valid in ["", "ntsc", "tinsley-vm-kali-1"] {
+            cfg.instances[0].guest_username = valid.into();
+            assert!(
+                validate_config(&cfg).is_ok(),
+                "expected `{valid}` to be accepted"
+            );
+        }
+
+        // Reserved or shell-injection usernames must be rejected
+        for invalid in ["root", "ntsc;id"] {
+            cfg.instances[0].guest_username = invalid.into();
+            assert!(
+                matches!(validate_config(&cfg), Err(CoreError::ConfigError(_))),
+                "expected `{invalid}` to be rejected"
+            );
+        }
     }
 }

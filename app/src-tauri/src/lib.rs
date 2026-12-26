@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use chrono::DateTime;
 use ntscvm_core::arch::VmEventKind;
-use ntscvm_core::diagnose::launch_elevated_whpx_enable;
+use ntscvm_core::diagnose::{detect_local_host_proxy, launch_elevated_whpx_enable};
 use ntscvm_core::doctor::inspect_install_drive;
 use ntscvm_core::downloader::{
     ImageManifest, find_images_manifest, probe_entry_mirrors_with_proxy,
@@ -21,6 +21,10 @@ use ntscvm_core::secrets::{
     discover_host_ssh_public_keys, get_or_create_instance_root_password, is_valid_ssh_public_key,
     load_or_create_secrets,
 };
+use ntscvm_core::updater::{
+    GithubUpdateInfo, check_github_release_update, cleanup_stale_update_files,
+    download_and_verify_github_installer, is_allowed_github_release_page_url,
+};
 use ntscvm_core::{
     AgentTransport, AppSnapshot, AptMirrorRequest, CacheCleanResult, CaptureStartRequest,
     DesktopMode, DistroId, DoctorReport, ExecRequest, FailureDiagnosis, HostMetricsSampler,
@@ -28,7 +32,7 @@ use ntscvm_core::{
     PackageCatalogResponse, PackageInstallRequest, PackageInstallResponse, PackageSearchResponse,
     PortForwardRule, Protocol, ProxyConfigRequest, ResetMode, RuntimeState, ShellSetupResponse,
     ToolkitId, VmConfig, VmInstance, VmLifecycle, VmManager, VmNetworkConfig, VmState,
-    derive_subnet_gateway_dns,
+    derive_subnet_gateway_dns, is_custom_desktop_package,
 };
 use serde::{Deserialize, Serialize};
 use tauri::image::Image;
@@ -84,6 +88,8 @@ pub struct AppState {
     pub idle_reclaim_requested: AtomicBool,
     pub visibility_lock: tokio::sync::Mutex<()>,
     pub tray_menu: Mutex<Option<TrayMenuHandles>>,
+    pub update_in_progress: AtomicBool,
+    pub pending_github_update: Mutex<Option<GithubUpdateInfo>>,
 }
 
 fn err_str(e: impl std::fmt::Display) -> String {
@@ -193,6 +199,15 @@ pub struct UpdateCheckResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pub_date: Option<String>,
     pub releases_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_size: Option<u64>,
+    pub prerelease: bool,
+    pub install_strategy: String,
+    pub can_install: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -1479,60 +1494,251 @@ async fn cmd_open_install_dir() -> Result<String, String> {
     Ok(dir_str)
 }
 
-#[tauri::command]
-async fn cmd_open_releases_page() -> Result<(), String> {
-    shell_open_url(RELEASES_URL).map_err(err_str)
+struct UpdateInProgressGuard<'a> {
+    flag: &'a AtomicBool,
+    armed: bool,
+}
+
+impl<'a> UpdateInProgressGuard<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Result<Self, String> {
+        flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "An update installation is already in progress.".to_string())?;
+        Ok(Self { flag, armed: true })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for UpdateInProgressGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn resolve_updater_proxy_port(state: &AppState) -> Option<u16> {
+    let cfg = state.manager.load_config().ok()?;
+    if !cfg.download_use_proxy {
+        return None;
+    }
+    cfg.host_proxy_port
+        .filter(|&p| p > 0)
+        .or_else(|| detect_local_host_proxy().detected_port)
 }
 
 #[tauri::command]
-async fn cmd_check_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
+async fn cmd_open_releases_page(url: Option<String>) -> Result<(), String> {
+    let target = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| is_allowed_github_release_page_url(u))
+        .unwrap_or(RELEASES_URL);
+    shell_open_url(target).map_err(err_str)
+}
+
+#[tauri::command]
+async fn cmd_update_update_settings(
+    state: State<'_, AppState>,
+    auto_check_updates: Option<bool>,
+    update_include_prereleases: Option<bool>,
+    skipped_update_version: Option<String>,
+) -> Result<VmConfig, String> {
+    let mut clear_pending = false;
+    let updated = state
+        .manager
+        .mutate_config(|cfg| {
+            if let Some(v) = auto_check_updates {
+                cfg.auto_check_updates = v;
+            }
+            if let Some(v) = update_include_prereleases {
+                if cfg.update_include_prereleases != v {
+                    clear_pending = true;
+                }
+                cfg.update_include_prereleases = v;
+            }
+            if let Some(v) = skipped_update_version {
+                cfg.skipped_update_version = v.trim().to_string();
+            }
+            Ok(())
+        })
+        .map_err(err_str)?;
+    if clear_pending && let Ok(mut pending) = state.pending_github_update.lock() {
+        *pending = None;
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn cmd_check_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    include_prereleases: Option<bool>,
+) -> Result<UpdateCheckResult, String> {
     let current_version = app.package_info().version.to_string();
-    if !updater_pubkey_configured(&app) {
-        return Ok(UpdateCheckResult {
-            status: "not_configured".into(),
-            current_version,
-            latest_version: None,
-            notes: None,
-            pub_date: None,
-            releases_url: RELEASES_URL.into(),
-            error: None,
-        });
+    let cfg_include_pre = state
+        .manager
+        .load_config()
+        .map(|c| c.update_include_prereleases)
+        .unwrap_or(false);
+    let include_pre = include_prereleases.unwrap_or(cfg_include_pre);
+    let proxy_port = resolve_updater_proxy_port(&state);
+    let signed_build = updater_pubkey_configured(&app);
+    let mut prerelease_info_opt: Option<GithubUpdateInfo> = None;
+
+    if signed_build
+        && include_pre
+        && let Ok(Some(info)) =
+            check_github_release_update(&current_version, true, proxy_port).await
+        && info.prerelease
+    {
+        prerelease_info_opt = Some(info);
     }
 
-    let updater = match app.updater() {
-        Ok(u) => u,
-        Err(err) => {
-            return Ok(UpdateCheckResult {
+    if signed_build && prerelease_info_opt.is_none() {
+        if let Ok(mut pending) = state.pending_github_update.lock() {
+            *pending = None;
+        }
+        let mut builder = app.updater_builder();
+        if let Some(port) = proxy_port
+            && let Ok(proxy_url) = format!("http://127.0.0.1:{port}").parse()
+        {
+            builder = builder.proxy(proxy_url);
+        }
+        let updater = match builder.build() {
+            Ok(u) => u,
+            Err(err) => {
+                return Ok(UpdateCheckResult {
+                    status: "error".into(),
+                    current_version,
+                    latest_version: None,
+                    notes: None,
+                    pub_date: None,
+                    releases_url: RELEASES_URL.into(),
+                    release_url: None,
+                    asset_name: None,
+                    asset_size: None,
+                    prerelease: false,
+                    install_strategy: "signed_tauri".into(),
+                    can_install: false,
+                    error: Some(err.to_string()),
+                });
+            }
+        };
+
+        return match updater.check().await {
+            Ok(Some(update)) => Ok(UpdateCheckResult {
+                status: "available".into(),
+                current_version: update.current_version,
+                latest_version: Some(update.version),
+                notes: update.body,
+                pub_date: update.date.map(|d| d.to_string()),
+                releases_url: RELEASES_URL.into(),
+                release_url: Some(RELEASES_URL.into()),
+                asset_name: None,
+                asset_size: None,
+                prerelease: false,
+                install_strategy: "signed_tauri".into(),
+                can_install: true,
+                error: None,
+            }),
+            Ok(None) => Ok(UpdateCheckResult {
+                status: "up_to_date".into(),
+                current_version,
+                latest_version: None,
+                notes: None,
+                pub_date: None,
+                releases_url: RELEASES_URL.into(),
+                release_url: None,
+                asset_name: None,
+                asset_size: None,
+                prerelease: false,
+                install_strategy: "signed_tauri".into(),
+                can_install: false,
+                error: None,
+            }),
+            Err(err) => Ok(UpdateCheckResult {
                 status: "error".into(),
                 current_version,
                 latest_version: None,
                 notes: None,
                 pub_date: None,
                 releases_url: RELEASES_URL.into(),
+                release_url: None,
+                asset_name: None,
+                asset_size: None,
+                prerelease: false,
+                install_strategy: "signed_tauri".into(),
+                can_install: false,
                 error: Some(err.to_string()),
-            });
-        }
+            }),
+        };
+    }
+
+    let gh_result = match prerelease_info_opt {
+        Some(info) => Ok(Some(info)),
+        None => check_github_release_update(&current_version, include_pre, proxy_port).await,
     };
 
-    match updater.check().await {
-        Ok(Some(update)) => Ok(UpdateCheckResult {
-            status: "available".into(),
-            current_version: update.current_version,
-            latest_version: Some(update.version),
-            notes: update.body,
-            pub_date: update.date.map(|d| d.to_string()),
-            releases_url: RELEASES_URL.into(),
-            error: None,
-        }),
-        Ok(None) => Ok(UpdateCheckResult {
-            status: "up_to_date".into(),
-            current_version,
-            latest_version: None,
-            notes: None,
-            pub_date: None,
-            releases_url: RELEASES_URL.into(),
-            error: None,
-        }),
+    match gh_result {
+        Ok(Some(info)) => {
+            let has_verified_asset = !signed_build
+                && info.asset_url.is_some()
+                && info.asset_name.is_some()
+                && (info.checksums_url.is_some() || info.asset_digest_sha256.is_some());
+            if let Ok(mut pending) = state.pending_github_update.lock() {
+                *pending = if has_verified_asset {
+                    Some(info.clone())
+                } else {
+                    None
+                };
+            }
+            Ok(UpdateCheckResult {
+                status: "available".into(),
+                current_version,
+                latest_version: Some(info.version),
+                notes: info.notes,
+                pub_date: info.pub_date,
+                releases_url: RELEASES_URL.into(),
+                release_url: Some(info.html_url),
+                asset_name: info.asset_name,
+                asset_size: info.asset_size,
+                prerelease: info.prerelease,
+                install_strategy: if has_verified_asset {
+                    "github_installer".into()
+                } else {
+                    "manual_only".into()
+                },
+                can_install: has_verified_asset,
+                error: None,
+            })
+        }
+        Ok(None) => {
+            if let Ok(mut pending) = state.pending_github_update.lock() {
+                *pending = None;
+            }
+            Ok(UpdateCheckResult {
+                status: "up_to_date".into(),
+                current_version,
+                latest_version: None,
+                notes: None,
+                pub_date: None,
+                releases_url: RELEASES_URL.into(),
+                release_url: None,
+                asset_name: None,
+                asset_size: None,
+                prerelease: false,
+                install_strategy: if signed_build {
+                    "signed_tauri".into()
+                } else {
+                    "github_installer".into()
+                },
+                can_install: false,
+                error: None,
+            })
+        }
         Err(err) => Ok(UpdateCheckResult {
             status: "error".into(),
             current_version,
@@ -1540,65 +1746,190 @@ async fn cmd_check_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
             notes: None,
             pub_date: None,
             releases_url: RELEASES_URL.into(),
+            release_url: None,
+            asset_name: None,
+            asset_size: None,
+            prerelease: false,
+            install_strategy: if signed_build {
+                "signed_tauri".into()
+            } else {
+                "github_installer".into()
+            },
+            can_install: false,
             error: Some(err.to_string()),
         }),
     }
 }
 
 #[tauri::command]
-async fn cmd_install_update(app: AppHandle) -> Result<UpdateInstallResult, String> {
-    if !updater_pubkey_configured(&app) {
-        return Err(
-            "Signed updater public key is not configured for this build. Download releases from GitHub Releases."
-                .into(),
+async fn cmd_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateInstallResult, String> {
+    let mut guard = UpdateInProgressGuard::acquire(&state.update_in_progress)?;
+    let proxy_port = resolve_updater_proxy_port(&state);
+
+    if updater_pubkey_configured(&app) {
+        let mut builder = app.updater_builder();
+        if let Some(port) = proxy_port
+            && let Ok(proxy_url) = format!("http://127.0.0.1:{port}").parse()
+        {
+            builder = builder.proxy(proxy_url);
+        }
+        let updater = builder.build().map_err(err_str)?;
+        let Some(update) = updater.check().await.map_err(err_str)? else {
+            return Err("Application is already up to date.".into());
+        };
+        let target_version = update.version.clone();
+        let app_dl = app.clone();
+        let app_verify = app.clone();
+        let mut downloaded: u64 = 0;
+
+        let bytes = update
+            .download(
+                move |chunk_len, content_len| {
+                    downloaded = downloaded.saturating_add(chunk_len as u64);
+                    let _ = app_dl.emit(
+                        "ntscvm://update-progress",
+                        &UpdateProgressEvent {
+                            phase: "downloading".into(),
+                            downloaded_bytes: downloaded,
+                            total_bytes: content_len,
+                        },
+                    );
+                },
+                move || {
+                    let _ = app_verify.emit(
+                        "ntscvm://update-progress",
+                        &UpdateProgressEvent {
+                            phase: "verifying".into(),
+                            downloaded_bytes: 0,
+                            total_bytes: None,
+                        },
+                    );
+                },
+            )
+            .await
+            .map_err(err_str)?;
+
+        let _ = app.emit(
+            "ntscvm://update-progress",
+            &UpdateProgressEvent {
+                phase: "stopping_vms".into(),
+                downloaded_bytes: bytes.len() as u64,
+                total_bytes: Some(bytes.len() as u64),
+            },
         );
+        state.manager.stop_all().await;
+
+        let _ = app.emit(
+            "ntscvm://update-progress",
+            &UpdateProgressEvent {
+                phase: "installing".into(),
+                downloaded_bytes: bytes.len() as u64,
+                total_bytes: Some(bytes.len() as u64),
+            },
+        );
+        update.install(bytes).map_err(err_str)?;
+        guard.disarm();
+        state.quitting.store(true, Ordering::SeqCst);
+
+        let restart_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            restart_handle.restart();
+        });
+
+        return Ok(UpdateInstallResult {
+            installed_version: target_version,
+            restarting: true,
+        });
     }
-    let updater = app.updater().map_err(err_str)?;
-    let Some(update) = updater.check().await.map_err(err_str)? else {
-        return Err("Application is already up to date.".into());
+
+    let cached_info = state
+        .pending_github_update
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let info = match cached_info {
+        Some(existing) => existing,
+        None => {
+            let current_version = app.package_info().version.to_string();
+            let include_pre = state
+                .manager
+                .load_config()
+                .map(|c| c.update_include_prereleases)
+                .unwrap_or(false);
+            check_github_release_update(&current_version, include_pre, proxy_port)
+                .await
+                .map_err(err_str)?
+                .ok_or_else(|| "Application is already up to date.".to_string())?
+        }
     };
-    let target_version = update.version.clone();
-    let app_dl = app.clone();
-    let app_done = app.clone();
-    let mut downloaded: u64 = 0;
 
-    update
-        .download_and_install(
-            move |chunk_len, content_len| {
-                downloaded = downloaded.saturating_add(chunk_len as u64);
-                let _ = app_dl.emit(
-                    "ntscvm://update-progress",
-                    &UpdateProgressEvent {
-                        phase: "downloading".into(),
-                        downloaded_bytes: downloaded,
-                        total_bytes: content_len,
-                    },
-                );
-            },
-            move || {
-                let _ = app_done.emit(
-                    "ntscvm://update-progress",
-                    &UpdateProgressEvent {
-                        phase: "installing".into(),
-                        downloaded_bytes: 0,
-                        total_bytes: None,
-                    },
-                );
-            },
-        )
-        .await
-        .map_err(err_str)?;
+    let updates_dir = state.manager.base_paths().data_dir().join("updates");
+    let app_progress = app.clone();
+    let downloaded = download_and_verify_github_installer(
+        &updates_dir,
+        &info,
+        proxy_port,
+        move |phase, dl, total| {
+            let _ = app_progress.emit(
+                "ntscvm://update-progress",
+                &UpdateProgressEvent {
+                    phase: phase.to_string(),
+                    downloaded_bytes: dl,
+                    total_bytes: total,
+                },
+            );
+        },
+    )
+    .await
+    .map_err(err_str)?;
 
-    let restart_handle = app.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        restart_handle.restart();
-    });
+    let _ = app.emit(
+        "ntscvm://update-progress",
+        &UpdateProgressEvent {
+            phase: "stopping_vms".into(),
+            downloaded_bytes: downloaded.size_bytes,
+            total_bytes: Some(downloaded.size_bytes),
+        },
+    );
+    state.manager.stop_all().await;
 
-    Ok(UpdateInstallResult {
-        installed_version: target_version,
-        restarting: true,
-    })
+    let _ = app.emit(
+        "ntscvm://update-progress",
+        &UpdateProgressEvent {
+            phase: "installing".into(),
+            downloaded_bytes: downloaded.size_bytes,
+            total_bytes: Some(downloaded.size_bytes),
+        },
+    );
+
+    #[cfg(windows)]
+    {
+        Command::new(&downloaded.installer_path)
+            .args(["/P", "/UPDATE", "/R"])
+            .spawn()
+            .map_err(|e| format!("failed to launch verified updater installer: {e}"))?;
+        guard.disarm();
+        state.quitting.store(true, Ordering::SeqCst);
+        let exit_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            exit_handle.exit(0);
+        });
+        Ok(UpdateInstallResult {
+            installed_version: downloaded.version,
+            restarting: true,
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = downloaded;
+        Err("In-app NSIS installer update is only supported on Windows.".into())
+    }
 }
 
 #[tauri::command]
@@ -1739,8 +2070,10 @@ async fn cmd_packages_install(
         .map_err(err_str)?;
     if resp.exit_code == 0 {
         let toolkits_owned = toolkits.clone();
+        let installed_owned = resp.installed.clone();
         let _ = state.manager.mutate_config(|cfg| {
-            let installed_desktop = toolkits_owned.iter().any(|t| t == "desktop");
+            let installed_desktop = toolkits_owned.iter().any(|t| t == "desktop")
+                || installed_owned.iter().any(|p| is_custom_desktop_package(p));
             if installed_desktop {
                 cfg.tier = ImageTier::Desktop;
             }
@@ -1758,6 +2091,11 @@ async fn cmd_packages_install(
                         && !active.toolkits.contains(&kit)
                     {
                         active.toolkits.push(kit);
+                    }
+                }
+                for p in &installed_owned {
+                    if is_custom_desktop_package(p) && !active.custom_packages.contains(p) {
+                        active.custom_packages.push(p.clone());
                     }
                 }
                 if installed_desktop {
@@ -1895,6 +2233,8 @@ pub fn run() {
             idle_reclaim_requested: AtomicBool::new(false),
             visibility_lock: tokio::sync::Mutex::new(()),
             tray_menu: Mutex::new(None),
+            update_in_progress: AtomicBool::new(false),
+            pending_github_update: Mutex::new(None),
         })
         .setup(|app| {
             let state = app.state::<AppState>();
@@ -1908,7 +2248,10 @@ pub fn run() {
 
             let mgr = Arc::clone(&state.manager);
             let handle = app.handle().clone();
+            let cur_ver = app.package_info().version.to_string();
+            let updates_dir = mgr.base_paths().data_dir().join("updates");
             tauri::async_runtime::spawn(async move {
+                cleanup_stale_update_files(&updates_dir, &cur_ver);
                 mgr.set_push_visible(true).await;
                 let st = handle.state::<AppState>();
                 if let Ok(cfg) = st.manager.load_config()
@@ -1985,6 +2328,7 @@ pub fn run() {
             cmd_enable_whpx,
             cmd_open_install_dir,
             cmd_open_releases_page,
+            cmd_update_update_settings,
             cmd_check_update,
             cmd_install_update,
             cmd_switch_instance,

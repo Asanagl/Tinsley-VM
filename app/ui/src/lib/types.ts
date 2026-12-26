@@ -155,6 +155,9 @@ export interface VmConfig {
   fast_boot?: boolean;
   close_to_tray?: boolean;
   idle_reclaim?: boolean;
+  auto_check_updates?: boolean;
+  update_include_prereleases?: boolean;
+  skipped_update_version?: string;
 }
 
 export interface RuntimeState {
@@ -343,11 +346,17 @@ export interface UpdateCheckResult {
   notes?: string | null;
   pub_date?: string | null;
   releases_url: string;
+  release_url?: string | null;
+  asset_name?: string | null;
+  asset_size?: number | null;
+  prerelease?: boolean;
+  install_strategy?: 'signed_tauri' | 'github_installer' | 'manual_only';
+  can_install?: boolean;
   error?: string | null;
 }
 
 export interface UpdateProgressEvent {
-  phase: 'downloading' | 'installing' | 'done';
+  phase: 'downloading' | 'verifying' | 'stopping_vms' | 'installing' | 'done';
   downloaded_bytes: number;
   total_bytes?: number | null;
 }

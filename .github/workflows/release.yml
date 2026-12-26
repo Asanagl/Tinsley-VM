@@ -29,12 +29,14 @@ jobs:
       - name: Resolve release version
         id: ver
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          $tag = "${{ inputs.tag }}"
+          $tag = $env:INPUT_TAG
           if ([string]::IsNullOrWhiteSpace($tag)) {
-            $tag = "${{ github.ref_name }}"
+            $tag = $env:GITHUB_REF_NAME
           }
-          $isPrerelease = ($tag -match '-')
           $ver = $tag.TrimStart("v")
           if ($ver -match '^(\d+\.\d+\.\d+)') {
             $ver = $Matches[1]
@@ -44,6 +46,7 @@ jobs:
               $tag = "v$ver"
             }
           }
+          $isPrerelease = ($tag -match '-')
           $ver4 = "$ver.0"
           $preStr = if ($isPrerelease) { "true" } else { "false" }
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -125,6 +128,7 @@ jobs:
         if: steps.sign_cfg.outputs.pfx == 'true'
         shell: pwsh
         env:
+          REL_VER: ${{ steps.ver.outputs.ver }}
           PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           PFX_PWD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: |
@@ -137,7 +141,7 @@ jobs:
           $targets = @(
             "target/release/ntscvm.exe",
             "app/src-tauri/target/release/ntscvm-cage-tauri.exe",
-            "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_${{ steps.ver.outputs.ver }}_x64-setup.exe"
+            "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_$($env:REL_VER)_x64-setup.exe"
           ) | Where-Object { Test-Path $_ }
           foreach ($t in $targets) {
             Write-Host "Signing $t"
@@ -145,20 +149,45 @@ jobs:
           }
           Remove-Item $pfxPath -Force
 
+      - name: Re-sign Tauri updater signature after Authenticode signing (if both configured)
+        if: steps.sign_cfg.outputs.azure == 'true' || steps.sign_cfg.outputs.pfx == 'true'
+        shell: pwsh
+        env:
+          REL_VER: ${{ steps.ver.outputs.ver }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_*_x64-setup.exe" | Select-Object -First 1
+            if ($nsis) {
+              Write-Host "Regenerating Tauri updater signature (.sig) for Authenticode-signed $($nsis.Name)..."
+              node app/ui/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$env:REL_VER" "$($nsis.FullName)"
+              if ($LASTEXITCODE -ne 0) { throw "tauri signer sign failed with exit code $LASTEXITCODE" }
+            }
+          }
+
       - name: Package Portable, MSIX (dev self-signed), and QEMU runtime
         shell: pwsh
+        env:
+          REL_VER: ${{ steps.ver.outputs.ver }}
+          REL_VER4: ${{ steps.ver.outputs.ver4 }}
         run: |
-          cargo run -p xtask -- package-portable --version "${{ steps.ver.outputs.ver }}"
-          cargo run -p xtask -- package-msix --version "${{ steps.ver.outputs.ver4 }}" --self-sign-dev
+          cargo run -p xtask -- package-portable --version "$env:REL_VER"
+          cargo run -p xtask -- package-msix --version "$env:REL_VER4" --self-sign-dev
           cargo run -p xtask -- package-qemu-runtime
 
       - name: Stage release assets, updater latest.json, and SHA256SUMS.txt
         shell: pwsh
+        env:
+          REL_VER: ${{ steps.ver.outputs.ver }}
+          REL_TAG: ${{ steps.ver.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.ver.outputs.is_prerelease }}
+          REPO: ${{ github.repository }}
         run: |
-          $ver = "${{ steps.ver.outputs.ver }}"
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $isPrerelease = "${{ steps.ver.outputs.is_prerelease }}" -eq "true"
-          $repo = "${{ github.repository }}"
+          $ver = $env:REL_VER
+          $tag = $env:REL_TAG
+          $isPrerelease = $env:IS_PRERELEASE -eq "true"
+          $repo = $env:REPO
           $stage = "dist-release"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
@@ -212,10 +241,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ steps.ver.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.ver.outputs.is_prerelease }}
+          OVERWRITE_RELEASE: ${{ inputs.overwrite_release }}
         run: |
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $isPrerelease = "${{ steps.ver.outputs.is_prerelease }}" -eq "true"
-          $overwrite = "${{ inputs.overwrite_release }}" -eq "true"
+          $tag = $env:REL_TAG
+          $isPrerelease = $env:IS_PRERELEASE -eq "true"
+          $overwrite = $env:OVERWRITE_RELEASE -eq "true"
           $files = Get-ChildItem "dist-release" -File | ForEach-Object { $_.FullName }
 
           $existingCount = 0

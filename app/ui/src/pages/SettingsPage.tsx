@@ -28,8 +28,6 @@ import type {
   AppSnapshot,
   DesktopCredentials,
   NetworkMode,
-  UpdateCheckResult,
-  UpdateProgressEvent,
   VmInstance,
   VmNetworkConfig,
 } from '../lib/types';
@@ -46,17 +44,20 @@ import {
 import { useSyncedDraft } from '../hooks/useSyncedDraft';
 import { useSafeTimeout } from '../hooks/useSafeTimeout';
 import { useToast } from '../hooks/useToast';
+import type { AppUpdaterState } from '../hooks/useAppUpdater';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { ProvisionLogPanel, type LogLineEntry } from '../components/ProvisionLogPanel';
 import type { PageId } from '../components/Sidebar';
 
 interface SettingsPageProps {
   snapshot: AppSnapshot;
+  updater: AppUpdaterState;
   onRefresh: () => Promise<void>;
   onNavigate?: (page: PageId) => void;
 }
 
-export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot, onRefresh }) => {
+export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
+  ({ snapshot, updater, onRefresh }) => {
   const { t } = useTranslation();
   const toast = useToast();
   const { config, runtime, install_drive } = snapshot;
@@ -110,8 +111,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [factoryConfirmOpen, setFactoryConfirmOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<VmInstance | null>(null);
-  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
-  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
   const [serialLogOpen, setSerialLogOpen] = useState(false);
   const [serialLogEntries, setSerialLogEntries] = useState<LogLineEntry[]>([]);
   const [netTargetId, setNetTargetId] = useState<string>(activeInstanceId);
@@ -521,13 +520,24 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     }
   };
 
-  const handleCheckUpdate = async () => {
-    setBusy('update-check');
+  const updateResult = updater.result;
+  const updateProgress = updater.progress;
+  const updateError = updater.error;
+  const autoCheckUpdates = config.auto_check_updates ?? true;
+  const includePrereleases = config.update_include_prereleases ?? false;
+  const skippedVersion = config.skipped_update_version ?? '';
+
+  const handleToggleAutoCheckUpdates = async () => {
+    setBusy('update-prefs');
     setErrorMsg(null);
-    setUpdateProgress(null);
     try {
-      const res = await ipc.checkForUpdate();
-      setUpdateResult(res);
+      const next = !autoCheckUpdates;
+      await toast.track(
+        t('toast.saving'),
+        () => ipc.updateUpdateSettings({ auto_check_updates: next }),
+        { success: t('toast.saved') }
+      );
+      await onRefresh();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -535,17 +545,50 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
     }
   };
 
-  const handleInstallUpdate = async () => {
-    setBusy('update-install');
+  const handleToggleIncludePrereleases = async () => {
+    setBusy('update-prefs');
     setErrorMsg(null);
     try {
-      await ipc.installUpdate((p) => setUpdateProgress(p));
-      setUpdateProgress({ phase: 'done', downloaded_bytes: 1, total_bytes: 1 });
+      const next = !includePrereleases;
+      await toast.track(
+        t('toast.saving'),
+        () => ipc.updateUpdateSettings({ update_include_prereleases: next }),
+        { success: t('toast.saved') }
+      );
+      await onRefresh();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(null);
     }
+  };
+
+  const handleCheckUpdate = async () => {
+    setErrorMsg(null);
+    const res = await updater.checkNow({ includePrereleases, silent: false });
+    if (res?.status === 'available' && res.latest_version) {
+      toast.info(t('settings.updateAvailable', { version: res.latest_version }));
+    } else if (res?.status === 'up_to_date') {
+      toast.success(t('settings.updateUpToDate', { version: res.current_version }));
+    } else if (res?.status === 'error') {
+      toast.error(res.error || 'Update check failed');
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setErrorMsg(null);
+    const hasRunning =
+      runtime.state === 'Running' ||
+      runtime.state === 'Starting' ||
+      runtime.state === 'Stopping' ||
+      Object.values(snapshot.instance_states ?? {}).some(
+        (st) => st === 'Running' || st === 'Starting' || st === 'Stopping'
+      );
+    if (hasRunning) {
+      updater.openPrompt();
+      return;
+    }
+    await updater.installNow();
   };
 
   const handleConfirmDeleteInstance = async () => {
@@ -1458,7 +1501,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
         </div>
       </section>
 
-      {/* Software Updates (tauri-plugin-updater) */}
+      {/* Software Updates (GitHub Releases + optional signed tauri-plugin-updater) */}
       <section className="card">
         <div className="row-between" style={{ marginBottom: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
@@ -1470,18 +1513,70 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
             <button
               type="button"
               className="btn btn-sm"
-              disabled={busy !== null}
+              disabled={busy !== null || updater.checking || updater.installing}
               onClick={() => void handleCheckUpdate()}
             >
               <RefreshCw size={13} />
               <span>
-                {busy === 'update-check' ? t('settings.checkingUpdate') : t('settings.checkUpdateBtn')}
+                {updater.checking ? t('settings.checkingUpdate') : t('settings.checkUpdateBtn')}
               </span>
             </button>
           </div>
         </div>
 
-        <div className="update-meta-row">
+        <div className="divider-row">
+          <div>
+            <div style={{ fontSize: 13 }}>{t('settings.autoCheckUpdatesLabel')}</div>
+            <div className="text-muted" style={{ fontSize: 12 }}>
+              {t('settings.autoCheckUpdatesDesc')}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoCheckUpdates}
+            aria-label={t('settings.autoCheckUpdatesLabel')}
+            className={`switch-btn${autoCheckUpdates ? ' on' : ''}`}
+            disabled={busy !== null || updater.installing}
+            onClick={() => void handleToggleAutoCheckUpdates()}
+          />
+        </div>
+
+        <div className="divider-row">
+          <div>
+            <div style={{ fontSize: 13 }}>{t('settings.includePrereleasesLabel')}</div>
+            <div className="text-muted" style={{ fontSize: 12 }}>
+              {t('settings.includePrereleasesDesc')}
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={includePrereleases}
+            aria-label={t('settings.includePrereleasesLabel')}
+            className={`switch-btn${includePrereleases ? ' on' : ''}`}
+            disabled={busy !== null || updater.installing}
+            onClick={() => void handleToggleIncludePrereleases()}
+          />
+        </div>
+
+        {skippedVersion && (
+          <div className="divider-row">
+            <span className="text-muted" style={{ fontSize: 12.5 }}>
+              {t('settings.skippedVersionNotice', { version: skippedVersion })}
+            </span>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy !== null}
+              onClick={() => void updater.clearSkippedVersion()}
+            >
+              {t('settings.clearSkippedBtn')}
+            </button>
+          </div>
+        )}
+
+        <div className="update-meta-row" style={{ marginTop: 12 }}>
           {!updateResult && (
             <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
               {t('settings.updatesHint')}
@@ -1510,9 +1605,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
             </div>
           )}
 
-          {updateResult?.status === 'error' && (
+          {(updateResult?.status === 'error' || updateError) && (
             <span style={{ fontSize: 12.5, color: 'var(--status-err-text)' }}>
-              {updateResult.error || 'Update check failed'}
+              {updateError || updateResult?.error || 'Update check failed'}
             </span>
           )}
 
@@ -1523,21 +1618,48 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
                   <span style={{ fontWeight: 600, fontSize: 13 }}>
                     {t('settings.updateAvailable', { version: updateResult.latest_version ?? '' })}
                   </span>
+                  {updateResult.prerelease && (
+                    <span className="tag tag-warn">{t('settings.updatePrereleaseBadge')}</span>
+                  )}
                   {updateResult.pub_date && (
                     <span className="tag-subtle font-mono-code">
                       {updateResult.pub_date.slice(0, 10)}
                     </span>
                   )}
+                  {updateResult.asset_size != null && updateResult.asset_size > 0 && (
+                    <span className="tag-subtle font-mono-code">
+                      {formatBytes(updateResult.asset_size)}
+                    </span>
+                  )}
+                  <span className="tag-subtle">
+                    {updateResult.install_strategy === 'signed_tauri'
+                      ? t('settings.updateVerifySigned')
+                      : updateResult.can_install !== false
+                      ? t('settings.updateVerifySha256')
+                      : t('settings.updateManualOnly')}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={busy !== null}
-                  onClick={() => void handleInstallUpdate()}
-                >
-                  <Download size={13} />
-                  <span>{t('settings.updateInstallBtn')}</span>
-                </button>
+                <div className="btn-group">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => void ipc.openReleasesPage(updateResult.release_url ?? undefined)}
+                  >
+                    <ExternalLink size={12} />
+                    <span>{t('settings.openReleasesBtn')}</span>
+                  </button>
+                  {updateResult.can_install !== false && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      disabled={busy !== null || updater.installing}
+                      onClick={() => void handleInstallUpdate()}
+                    >
+                      <Download size={13} />
+                      <span>{t('settings.updateInstallBtn')}</span>
+                    </button>
+                  )}
+                </div>
               </div>
               {updateResult.notes && (
                 <div className="update-notes">{updateResult.notes}</div>
@@ -1554,25 +1676,34 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(({ snapshot,
                     }}
                   >
                     <span>
-                      {updateProgress.phase === 'installing'
+                      {updateProgress.phase === 'verifying'
+                        ? t('settings.updateVerifying')
+                        : updateProgress.phase === 'stopping_vms'
+                        ? t('settings.updateStoppingVms')
+                        : updateProgress.phase === 'installing'
                         ? t('settings.updateInstalling')
                         : updateProgress.phase === 'done'
                         ? t('settings.updateRestarting')
                         : t('settings.updateDownloading')}
                     </span>
-                    {updateProgress.total_bytes != null && updateProgress.total_bytes > 0 && (
-                      <span className="font-mono-code">
-                        {formatBytes(updateProgress.downloaded_bytes)} /{' '}
-                        {formatBytes(updateProgress.total_bytes)}
-                      </span>
-                    )}
+                    {updateProgress.phase === 'downloading' &&
+                      updateProgress.total_bytes != null &&
+                      updateProgress.total_bytes > 0 && (
+                        <span className="font-mono-code">
+                          {formatBytes(updateProgress.downloaded_bytes)} /{' '}
+                          {formatBytes(updateProgress.total_bytes)}
+                        </span>
+                      )}
                   </div>
                   <div className="hairline-track thick stacked">
                     <div
                       className="hairline-layer"
                       style={{
                         transform: `scaleX(${
-                          updateProgress.phase === 'done' || updateProgress.phase === 'installing'
+                          updateProgress.phase === 'done' ||
+                          updateProgress.phase === 'installing' ||
+                          updateProgress.phase === 'stopping_vms' ||
+                          updateProgress.phase === 'verifying'
                             ? '1.0000'
                             : updateProgress.total_bytes && updateProgress.total_bytes > 0
                             ? Math.min(

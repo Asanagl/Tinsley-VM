@@ -194,3 +194,116 @@ async def test_rfb_vnc_password_encoding_and_fallback(tmp_path: Path, monkeypatc
     ok = await desktop._ensure_vnc_passwd(passwd_file)
     assert ok is True
     assert passwd_file.read_bytes().hex() == "ef389dce3df9263a"
+
+
+def test_desktop_defaults_icons_wallpaper_and_multi_de_session(tmp_path: Path) -> None:
+    from ntscvm_agent.desktop import (
+        detect_default_gtk_theme,
+        detect_default_icon_theme,
+        detect_default_wallpaper,
+        detect_desktop_session_lines,
+        ensure_desktop_defaults,
+    )
+
+    # Set up fake icons, themes, wallpaper, and .desktop files
+    icon_root = tmp_path / "icons"
+    (icon_root / "Papirus-Dark").mkdir(parents=True)
+    (icon_root / "Papirus-Dark" / "index.theme").write_text("[Icon Theme]\n", encoding="utf-8")
+    (icon_root / "Adwaita").mkdir(parents=True)
+    (icon_root / "Adwaita" / "index.theme").write_text("[Icon Theme]\n", encoding="utf-8")
+
+    theme_root = tmp_path / "themes"
+    (theme_root / "Kali-Dark").mkdir(parents=True)
+    (theme_root / "Kali-Dark" / "index.theme").write_text("[Desktop Entry]\n", encoding="utf-8")
+
+    wp_dir = tmp_path / "backgrounds"
+    wp_dir.mkdir(parents=True)
+    wp_file = wp_dir / "kali-waves.png"
+    wp_file.write_bytes(b"png")
+
+    apps_dir = tmp_path / "apps"
+    apps_dir.mkdir(parents=True)
+    (apps_dir / "xfce4-terminal.desktop").write_text("[Desktop Entry]\nName=Terminal\n", encoding="utf-8")
+    (apps_dir / "org.wireshark.Wireshark.desktop").write_text("[Desktop Entry]\nName=Wireshark\n", encoding="utf-8")
+
+    assert detect_default_icon_theme("kali", icon_root=icon_root) == "Papirus-Dark"
+    assert detect_default_icon_theme("debian13", icon_root=icon_root) == "Adwaita"
+    assert detect_default_gtk_theme("kali", theme_root=theme_root) == "Kali-Dark"
+    assert detect_default_wallpaper("kali", search_roots=(wp_dir,)) == str(wp_file)
+
+    home = tmp_path / "home" / "alice"
+    applied = ensure_desktop_defaults(
+        home,
+        "alice",
+        "kali",
+        wallpaper_roots=(wp_dir,),
+        icon_root=icon_root,
+        theme_root=theme_root,
+        apps_dir=apps_dir,
+    )
+    assert applied == {
+        "icon_theme": "Papirus-Dark",
+        "gtk_theme": "Kali-Dark",
+        "wallpaper": str(wp_file),
+    }
+
+    xsettings = (home / ".config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml").read_text(encoding="utf-8")
+    assert 'value="Papirus-Dark"' in xsettings
+    assert 'value="Kali-Dark"' in xsettings
+
+    desktop_xml = (home / ".config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml").read_text(encoding="utf-8")
+    assert str(wp_file) in desktop_xml
+    assert "monitorVNC-0" in desktop_xml
+    assert "monitorrdp0" in desktop_xml
+
+    assert (home / "Desktop" / "terminal.desktop").is_file()
+    assert (home / "Desktop" / "wireshark.desktop").is_file()
+
+    # Preserve existing valid user wallpaper on repeat run
+    custom_wp = wp_dir / "custom-user.jpg"
+    custom_wp.write_bytes(b"jpg")
+    (home / ".config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml").write_text(
+        desktop_xml.replace(str(wp_file), str(custom_wp)),
+        encoding="utf-8",
+    )
+    ensure_desktop_defaults(
+        home,
+        "alice",
+        "kali",
+        wallpaper_roots=(wp_dir,),
+        icon_root=icon_root,
+        theme_root=theme_root,
+        apps_dir=apps_dir,
+    )
+    preserved = (home / ".config/xfce4/xfconf/xfce-perchannel-xml/xfce4-desktop.xml").read_text(encoding="utf-8")
+    assert str(custom_wp) in preserved
+
+    # Multi-DE session detection prefers GNOME/KDE when installed
+    gnome_lines = "\n".join(detect_desktop_session_lines(lambda b: f"/usr/bin/{b}" if b == "gnome-session" else None))
+    assert "gnome-session" in gnome_lines
+    assert "LIBGL_ALWAYS_SOFTWARE=1" in gnome_lines
+
+    kde_lines = "\n".join(detect_desktop_session_lines(lambda b: f"/usr/bin/{b}" if b == "startplasma-x11" else None))
+    assert "startplasma-x11" in kde_lines
+
+    xfce_lines = "\n".join(detect_desktop_session_lines(lambda b: f"/usr/bin/{b}" if b == "startxfce4" else None))
+    assert "startxfce4" in xfce_lines
+
+    # _ensure_xstartup must rewrite agent-managed XFCE script when GNOME is installed later
+    import ntscvm_agent.desktop as desktop_mod
+
+    orig_which = desktop_mod.shutil.which
+    try:
+        cfg_up = RuntimeConfig(agent_token="tok", home_root=home, guest_username="alice")
+        dm = DesktopManager(config=cfg_up)
+        desktop_mod.shutil.which = lambda b: f"/usr/bin/{b}" if b == "startxfce4" else None  # type: ignore[assignment]
+        xs = dm._ensure_xstartup()
+        assert "startxfce4" in xs.read_text(encoding="utf-8")
+        assert "startxfce4" in (home / ".xsession").read_text(encoding="utf-8")
+
+        desktop_mod.shutil.which = lambda b: f"/usr/bin/{b}" if b == "gnome-session" else None  # type: ignore[assignment]
+        dm._ensure_xstartup()
+        assert "gnome-session" in xs.read_text(encoding="utf-8")
+        assert "gnome-session" in (home / ".xsession").read_text(encoding="utf-8")
+    finally:
+        desktop_mod.shutil.which = orig_which

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from .config import RuntimeConfig
+from .config import RuntimeConfig, detect_os_release
 from .files import chown_guest
 from .pty_shim import get_guest_identity
 
@@ -195,6 +195,449 @@ async def _default_port_probe(port: int) -> bool:
         return True
     except Exception:
         return False
+
+
+_XSTARTUP_MARKER = "# tinsley-vm-xstartup v2"
+
+_WALLPAPER_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "kali": (
+        "/usr/share/backgrounds/kali/kali-cubes.jpg",
+        "/usr/share/backgrounds/kali/kali-cubes-16x9.jpg",
+        "/usr/share/backgrounds/kali/kali-waves.png",
+        "/usr/share/backgrounds/kali/kali-maze.jpg",
+        "/usr/share/backgrounds/kali-16x9/default",
+    ),
+    "ubuntu2404": (
+        "/usr/share/backgrounds/warty-final-ubuntu.png",
+        "/usr/share/backgrounds/ubuntu-default-greyscale-wallpaper.png",
+    ),
+    "debian13": (
+        "/usr/share/images/desktop-base/default",
+        "/usr/share/images/desktop-base/desktop-background",
+    ),
+    "fedora42": (
+        "/usr/share/backgrounds/default.png",
+        "/usr/share/backgrounds/default.jpg",
+        "/usr/share/backgrounds/default.jxl",
+    ),
+    "centos_stream9": (
+        "/usr/share/backgrounds/default.png",
+        "/usr/share/backgrounds/default.jpg",
+    ),
+}
+
+_WALLPAPER_GLOB_DIRS: dict[str, tuple[str, ...]] = {
+    "kali": (
+        "/usr/share/backgrounds/kali",
+        "/usr/share/backgrounds/kali-16x9",
+        "/usr/share/backgrounds/xfce",
+        "/usr/share/images/desktop-base",
+    ),
+    "ubuntu2404": (
+        "/usr/share/backgrounds",
+        "/usr/share/backgrounds/xfce",
+    ),
+    "debian13": (
+        "/usr/share/images/desktop-base",
+        "/usr/share/desktop-base",
+        "/usr/share/backgrounds/xfce",
+    ),
+    "fedora42": (
+        "/usr/share/backgrounds",
+        "/usr/share/backgrounds/xfce",
+    ),
+    "centos_stream9": (
+        "/usr/share/backgrounds",
+        "/usr/share/backgrounds/xfce",
+    ),
+}
+
+_ICON_THEME_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "kali": (
+        "Flat-Remix-Blue-Dark",
+        "Flat-Remix-Blue-Light",
+        "Papirus-Dark",
+        "Papirus",
+        "Adwaita",
+        "elementary-xfce",
+        "Tango",
+        "hicolor",
+    ),
+    "ubuntu2404": (
+        "Yaru",
+        "Papirus",
+        "elementary-xfce",
+        "Adwaita",
+        "Tango",
+        "hicolor",
+    ),
+    "debian13": (
+        "Adwaita",
+        "elementary-xfce",
+        "Papirus",
+        "Tango",
+        "gnome",
+        "hicolor",
+    ),
+    "fedora42": (
+        "Adwaita",
+        "elementary-xfce",
+        "Papirus",
+        "Tango",
+        "gnome",
+        "hicolor",
+    ),
+    "centos_stream9": (
+        "Adwaita",
+        "elementary-xfce",
+        "Papirus",
+        "Tango",
+        "gnome",
+        "hicolor",
+    ),
+}
+
+_GTK_THEME_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "kali": (
+        "Kali-Dark",
+        "Kali-Light",
+        "Greybird",
+        "Adwaita",
+        "Default",
+    ),
+    "ubuntu2404": (
+        "Yaru",
+        "Yaru-dark",
+        "Greybird",
+        "Adwaita",
+        "Default",
+    ),
+    "debian13": (
+        "Greybird",
+        "Adwaita",
+        "Default",
+    ),
+    "fedora42": (
+        "Adwaita",
+        "Greybird",
+        "Default",
+    ),
+    "centos_stream9": (
+        "Adwaita",
+        "Greybird",
+        "Default",
+    ),
+}
+
+_DEFAULT_DESKTOP_LAUNCHERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("terminal.desktop", ("xfce4-terminal.desktop", "org.gnome.Terminal.desktop")),
+    ("firefox.desktop", ("firefox-esr.desktop", "firefox.desktop")),
+    ("wireshark.desktop", ("org.wireshark.Wireshark.desktop", "wireshark.desktop")),
+    ("files.desktop", ("thunar.desktop", "org.gnome.Nautilus.desktop")),
+)
+
+_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".svg")
+
+
+def _xml_attr_escape(val: str) -> str:
+    return (
+        val.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+    )
+
+
+def detect_default_wallpaper(
+    distro_id: str,
+    *,
+    search_roots: tuple[Path, ...] | None = None,
+) -> str | None:
+    """Return the first existing real distro wallpaper image path, or None."""
+    if search_roots is None:
+        for cand in _WALLPAPER_CANDIDATES.get(distro_id, ()):
+            p = Path(cand)
+            if p.is_file():
+                return str(p)
+        dirs = [Path(d) for d in _WALLPAPER_GLOB_DIRS.get(distro_id, ())]
+        dirs.extend(
+            [
+                Path("/usr/share/backgrounds/xfce"),
+                Path("/usr/share/images/desktop-base"),
+                Path("/usr/share/backgrounds"),
+            ]
+        )
+    else:
+        dirs = list(search_roots)
+
+    seen_dirs: set[str] = set()
+    for base in dirs:
+        key = str(base)
+        if key in seen_dirs or not base.is_dir():
+            continue
+        seen_dirs.add(key)
+        try:
+            for item in sorted(base.iterdir()):
+                if not item.is_file():
+                    continue
+                low = item.name.lower()
+                if any(low.endswith(ext) for ext in _IMAGE_SUFFIXES) and "lock" not in low:
+                    return str(item)
+        except OSError:
+            continue
+    return None
+
+
+def detect_default_icon_theme(
+    distro_id: str,
+    *,
+    icon_root: Path = Path("/usr/share/icons"),
+) -> str:
+    """Pick the best installed icon theme directory containing an index.theme file."""
+    cands = _ICON_THEME_CANDIDATES.get(
+        distro_id, ("Adwaita", "elementary-xfce", "Papirus", "Tango", "hicolor")
+    )
+    for name in cands:
+        if (icon_root / name / "index.theme").is_file():
+            return name
+    return "Adwaita"
+
+
+def detect_default_gtk_theme(
+    distro_id: str,
+    *,
+    theme_root: Path = Path("/usr/share/themes"),
+) -> str:
+    """Pick the best installed GTK theme directory containing an index.theme file."""
+    cands = _GTK_THEME_CANDIDATES.get(distro_id, ("Greybird", "Adwaita", "Default"))
+    for name in cands:
+        if (theme_root / name / "index.theme").is_file():
+            return name
+    return "Adwaita"
+
+
+def detect_desktop_session_lines(
+    which: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """Return shell exec lines for the best installed X11 desktop session."""
+    lookup = which or shutil.which
+    if lookup("gnome-session"):
+        return [
+            "export XDG_SESSION_TYPE=x11",
+            "export GDK_BACKEND=x11",
+            "export LIBGL_ALWAYS_SOFTWARE=1",
+            "export GNOME_SHELL_SESSION_MODE=ubuntu 2>/dev/null || true",
+            'if command -v dbus-run-session >/dev/null 2>&1; then',
+            '  exec dbus-run-session -- gnome-session --session=gnome',
+            "fi",
+            "exec gnome-session",
+        ]
+    if lookup("startplasma-x11"):
+        return [
+            "export XDG_SESSION_TYPE=x11",
+            "export LIBGL_ALWAYS_SOFTWARE=1",
+            'if command -v dbus-run-session >/dev/null 2>&1; then',
+            "  exec dbus-run-session -- startplasma-x11",
+            "fi",
+            "exec startplasma-x11",
+        ]
+    if lookup("startxfce4"):
+        return [
+            'if command -v dbus-launch >/dev/null 2>&1; then',
+            "  exec dbus-launch --exit-with-session startxfce4",
+            "fi",
+            "exec startxfce4",
+        ]
+    if lookup("mate-session"):
+        return [
+            'if command -v dbus-run-session >/dev/null 2>&1; then',
+            "  exec dbus-run-session -- mate-session",
+            "fi",
+            "exec mate-session",
+        ]
+    if lookup("startlxqt"):
+        return [
+            'if command -v dbus-run-session >/dev/null 2>&1; then',
+            "  exec dbus-run-session -- startlxqt",
+            "fi",
+            "exec startlxqt",
+        ]
+    return [
+        'if command -v dbus-launch >/dev/null 2>&1; then',
+        "  exec dbus-launch --exit-with-session startxfce4",
+        "fi",
+        "exec startxfce4",
+    ]
+
+
+def ensure_desktop_defaults(
+    home_root: Path,
+    username: str,
+    distro_id: str,
+    *,
+    wallpaper_roots: tuple[Path, ...] | None = None,
+    icon_root: Path = Path("/usr/share/icons"),
+    theme_root: Path = Path("/usr/share/themes"),
+    apps_dir: Path = Path("/usr/share/applications"),
+) -> dict[str, str]:
+    """Ensure XFCE/GTK icon themes, wallpaper, and launcher shortcuts exist without clobbering user choices."""
+    icon_theme = detect_default_icon_theme(distro_id, icon_root=icon_root)
+    gtk_theme = detect_default_gtk_theme(distro_id, theme_root=theme_root)
+    wallpaper = detect_default_wallpaper(distro_id, search_roots=wallpaper_roots) or ""
+
+    xfconf_dir = home_root / ".config" / "xfce4" / "xfconf" / "xfce-perchannel-xml"
+    xfconf_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. xsettings.xml (theme, icon theme, font antialiasing)
+    xsettings_path = xfconf_dir / "xsettings.xml"
+    rewrite_xsettings = not xsettings_path.is_file()
+    if not rewrite_xsettings:
+        try:
+            existing = xsettings_path.read_text(encoding="utf-8", errors="replace")
+            if 'name="IconThemeName"' not in existing:
+                rewrite_xsettings = True
+            else:
+                # Repair if referencing an uninstalled icon theme
+                import re
+
+                m = re.search(
+                    r'name="IconThemeName"[^>]*value="([^"]+)"', existing
+                )
+                if m and not (icon_root / m.group(1) / "index.theme").is_file():
+                    rewrite_xsettings = True
+        except OSError:
+            rewrite_xsettings = True
+
+    if rewrite_xsettings:
+        xsettings_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<channel name="xsettings" version="1.0">\n'
+            '  <property name="Net" type="empty">\n'
+            f'    <property name="ThemeName" type="string" value="{_xml_attr_escape(gtk_theme)}"/>\n'
+            f'    <property name="IconThemeName" type="string" value="{_xml_attr_escape(icon_theme)}"/>\n'
+            "  </property>\n"
+            '  <property name="Gtk" type="empty">\n'
+            '    <property name="FontName" type="string" value="Sans 10"/>\n'
+            '    <property name="MonospaceFontName" type="string" value="Monospace 10"/>\n'
+            "  </property>\n"
+            '  <property name="Xft" type="empty">\n'
+            '    <property name="Antialias" type="int" value="1"/>\n'
+            '    <property name="Hinting" type="int" value="1"/>\n'
+            '    <property name="HintStyle" type="string" value="hintslight"/>\n'
+            "  </property>\n"
+            "</channel>\n"
+        )
+        xsettings_path.write_text(xsettings_xml, encoding="utf-8")
+
+    # 2. xfce4-desktop.xml (wallpaper across monitor aliases + Home/Trash icons)
+    desktop_xml_path = xfconf_dir / "xfce4-desktop.xml"
+    rewrite_desktop = not desktop_xml_path.is_file()
+    if not rewrite_desktop and wallpaper:
+        try:
+            existing_dt = desktop_xml_path.read_text(encoding="utf-8", errors="replace")
+            if "last-image" not in existing_dt:
+                rewrite_desktop = True
+            else:
+                import re
+
+                m = re.search(r'name="last-image"[^>]*value="([^"]*)"', existing_dt)
+                if m and (not m.group(1) or not Path(m.group(1)).is_file()):
+                    rewrite_desktop = True
+        except OSError:
+            rewrite_desktop = True
+
+    if rewrite_desktop:
+        wp_escaped = _xml_attr_escape(wallpaper)
+        monitors = ("monitor0", "monitorVNC-0", "monitorrdp0", "monitordefault")
+        mon_blocks = "\n".join(
+            f'      <property name="{mon}" type="empty">\n'
+            '        <property name="workspace0" type="empty">\n'
+            '          <property name="color-style" type="int" value="0"/>\n'
+            '          <property name="image-style" type="int" value="5"/>\n'
+            + (
+                f'          <property name="last-image" type="string" value="{wp_escaped}"/>\n'
+                if wallpaper
+                else ""
+            )
+            + "        </property>\n"
+            "      </property>"
+            for mon in monitors
+        )
+        desktop_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<channel name="xfce4-desktop" version="1.0">\n'
+            '  <property name="backdrop" type="empty">\n'
+            '    <property name="screen0" type="empty">\n'
+            f"{mon_blocks}\n"
+            "    </property>\n"
+            "  </property>\n"
+            '  <property name="desktop-icons" type="empty">\n'
+            '    <property name="icon-size" type="uint" value="42"/>\n'
+            '    <property name="file-icons" type="empty">\n'
+            '      <property name="show-home" type="bool" value="true"/>\n'
+            '      <property name="show-trash" type="bool" value="true"/>\n'
+            '      <property name="show-filesystem" type="bool" value="false"/>\n'
+            "    </property>\n"
+            "  </property>\n"
+            "</channel>\n"
+        )
+        desktop_xml_path.write_text(desktop_xml, encoding="utf-8")
+
+    # 3. xfwm4.xml (window manager theme)
+    xfwm_path = xfconf_dir / "xfwm4.xml"
+    if not xfwm_path.is_file():
+        xfwm_path.write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<channel name="xfwm4" version="1.0">\n'
+            '  <property name="general" type="empty">\n'
+            '    <property name="theme" type="string" value="Default"/>\n'
+            '    <property name="title_font" type="string" value="Sans Bold 9"/>\n'
+            '    <property name="use_compositing" type="bool" value="false"/>\n'
+            "  </property>\n"
+            "</channel>\n",
+            encoding="utf-8",
+        )
+
+    # 4. GTK 3 settings.ini
+    gtk3_dir = home_root / ".config" / "gtk-3.0"
+    gtk3_dir.mkdir(parents=True, exist_ok=True)
+    gtk3_ini = gtk3_dir / "settings.ini"
+    if not gtk3_ini.is_file():
+        gtk3_ini.write_text(
+            "[Settings]\n"
+            f"gtk-theme-name={gtk_theme}\n"
+            f"gtk-icon-theme-name={icon_theme}\n"
+            "gtk-font-name=Sans 10\n"
+            "gtk-application-prefer-dark-theme=false\n",
+            encoding="utf-8",
+        )
+
+    # 5. Desktop shortcuts (only populate when ~/Desktop has no .desktop files yet)
+    desktop_dir = home_root / "Desktop"
+    desktop_dir.mkdir(parents=True, exist_ok=True)
+    if not list(desktop_dir.glob("*.desktop")):
+        for dst_name, src_names in _DEFAULT_DESKTOP_LAUNCHERS:
+            for src_name in src_names:
+                src = apps_dir / src_name
+                if src.is_file():
+                    dst = desktop_dir / dst_name
+                    try:
+                        shutil.copyfile(src, dst)
+                        if os.name == "posix":
+                            os.chmod(dst, 0o755)
+                    except OSError:
+                        pass
+                    break
+
+    if os.name == "posix":
+        chown_guest(home_root / ".config", username, recursive=True)
+        chown_guest(desktop_dir, username, recursive=True)
+
+    return {
+        "icon_theme": icon_theme,
+        "gtk_theme": gtk_theme,
+        "wallpaper": wallpaper,
+    }
 
 
 @dataclass
@@ -382,32 +825,56 @@ class DesktopManager:
             chown_guest(vnc_passwd_path.parent, self._username, recursive=True)
         return True
 
+    def _apply_desktop_defaults(self) -> None:
+        try:
+            distro_id = detect_os_release().get("distro_id", "debian13")
+            ensure_desktop_defaults(self._home_root, self._username, distro_id)
+        except Exception as exc:
+            logger.warning("Failed to apply desktop defaults: %s", exc)
+
     def _ensure_xstartup(self) -> Path:
         vnc_dir = self._home_root / ".vnc"
         vnc_dir.mkdir(parents=True, exist_ok=True)
         xstartup = vnc_dir / "xstartup"
+        session_lines = "\n".join(detect_desktop_session_lines())
+        script = (
+            "#!/bin/sh\n"
+            f"{_XSTARTUP_MARKER}\n"
+            "unset SESSION_MANAGER\n"
+            "unset DBUS_SESSION_BUS_ADDRESS\n"
+            "export XDG_CONFIG_DIRS=/etc/xdg\n"
+            f"{session_lines}\n"
+        )
         needs_write = not xstartup.is_file()
         if not needs_write:
             try:
                 content = xstartup.read_text(encoding="utf-8", errors="replace")
-                if "dbus-launch" not in content and "dbus-run-session" not in content:
+                if _XSTARTUP_MARKER not in content or content != script:
                     needs_write = True
             except OSError:
                 needs_write = True
         if needs_write:
-            xstartup.write_text(
-                "#!/bin/sh\n"
-                "unset SESSION_MANAGER\n"
-                "unset DBUS_SESSION_BUS_ADDRESS\n"
-                "if command -v dbus-launch >/dev/null 2>&1; then\n"
-                "  exec dbus-launch --exit-with-session startxfce4\n"
-                "fi\n"
-                "exec startxfce4\n",
-                encoding="utf-8",
-            )
+            xstartup.write_text(script, encoding="utf-8")
             if os.name == "posix":
                 os.chmod(xstartup, 0o755)
                 chown_guest(vnc_dir, self._username, recursive=True)
+
+        # Keep ~/.xsession in sync for xrdp parity
+        xsession = self._home_root / ".xsession"
+        write_xs = not xsession.is_file()
+        if not write_xs:
+            try:
+                xs_content = xsession.read_text(encoding="utf-8", errors="replace")
+                if _XSTARTUP_MARKER not in xs_content or xs_content != script:
+                    write_xs = True
+            except OSError:
+                write_xs = True
+        if write_xs:
+            xsession.write_text(script, encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(xsession, 0o755)
+                chown_guest(xsession, self._username)
+
         return xstartup
 
     async def _start_vnc(self) -> None:
@@ -431,6 +898,7 @@ class DesktopManager:
                     f"Cannot start VNC desktop: guest user '{self._username}' does not exist"
                 )
             uid, gid, extra_gids, home_dir, _ = ident
+            self._apply_desktop_defaults()
             xstartup = self._ensure_xstartup()
 
             xvnc_bin = shutil.which("Xvnc")
@@ -553,6 +1021,8 @@ class DesktopManager:
 
     async def _start_xrdp(self) -> None:
         if os.name == "posix":
+            self._apply_desktop_defaults()
+            self._ensure_xstartup()
             rc, out, err = await self._run_cmd(
                 ["systemctl", "start", "xrdp-sesman", "xrdp"]
             )

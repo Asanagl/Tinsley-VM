@@ -401,3 +401,81 @@ async def test_custom_packages_validation_search_and_http_endpoints(
         )
         assert ok_i.status == 200
         assert (await ok_i.json())["installed"] == ["htop"]
+
+
+async def test_custom_de_package_auto_adds_vnc_xrdp_bridge(tmp_path: Path) -> None:
+    from ntscvm_agent.packages import install_toolkits, resolve_packages_for_distro
+
+    # Verify per-distro icon & wallpaper packages exist in desktop toolkit
+    assert "kali-themes" in resolve_packages_for_distro("desktop", "kali")
+    assert "papirus-icon-theme" in resolve_packages_for_distro("desktop", "kali")
+    assert "ubuntu-wallpapers" in resolve_packages_for_distro("desktop", "ubuntu2404")
+    assert "desktop-base" in resolve_packages_for_distro("desktop", "debian13")
+    assert "fedora-backgrounds" in resolve_packages_for_distro("desktop", "fedora42")
+    fed_pkgs = resolve_packages_for_distro("desktop", "fedora42")
+    assert "google-noto-sans-cjk-vf-fonts" in fed_pkgs
+    assert "google-noto-sans-cjk-ttc-fonts" not in fed_pkgs
+    centos_pkgs = resolve_packages_for_distro("desktop", "centos_stream9")
+    assert "xorg-x11-server-Xorg" in centos_pkgs
+    assert "google-noto-sans-cjk-ttc-fonts" in centos_pkgs
+
+    calls: list[list[str]] = []
+
+    async def fake_runner(cmd: list[str]) -> tuple[int, str, str]:
+        calls.append(cmd)
+        return 0, "ok", ""
+
+    res = await install_toolkits(
+        [],
+        packages=["gnome-core"],
+        distro_id="debian13",
+        run_cmd=fake_runner,
+        os_release_path=tmp_path / "missing",
+        cfg=RuntimeConfig(agent_token="tok", home_root=tmp_path, guest_username="alice"),
+    )
+    assert res["exit_code"] == 0
+    install_cmd = next(c for c in calls if "install" in c)
+    assert "gnome-core" in install_cmd
+    assert "tigervnc-standalone-server" in install_cmd
+    assert "librsvg2-common" in install_cmd
+    assert "xrdp" in install_cmd
+    assert any(c[:2] == ["systemctl", "disable"] and c[2] == "xrdp" for c in calls)
+
+    # DNF MATE / LXQt session packages trigger DNF bridge with Fedora VF fonts
+    dnf_calls: list[list[str]] = []
+
+    async def fake_dnf_runner(cmd: list[str]) -> tuple[int, str, str]:
+        dnf_calls.append(cmd)
+        return 0, "ok", ""
+
+    await install_toolkits(
+        [],
+        packages=["mate-session-manager"],
+        distro_id="fedora42",
+        run_cmd=fake_dnf_runner,
+        os_release_path=tmp_path / "missing",
+        cfg=RuntimeConfig(agent_token="tok", home_root=tmp_path, guest_username="alice"),
+    )
+    dnf_install = next(c for c in dnf_calls if "install" in c)
+    assert "google-noto-sans-cjk-vf-fonts" in dnf_install
+    assert "tigervnc-server-minimal" in dnf_install
+
+    cs_calls: list[list[str]] = []
+
+    async def fake_cs_runner(cmd: list[str]) -> tuple[int, str, str]:
+        cs_calls.append(cmd)
+        return 0, "ok", ""
+
+    await install_toolkits(
+        [],
+        packages=["lxqt-session"],
+        distro_id="centos_stream9",
+        run_cmd=fake_cs_runner,
+        os_release_path=tmp_path / "missing",
+        cfg=RuntimeConfig(agent_token="tok", home_root=tmp_path, guest_username="alice"),
+    )
+    cs_install = next(
+        c for c in cs_calls if "install" in c and "lxqt-session" in c
+    )
+    assert "xorg-x11-server-Xorg" in cs_install
+    assert "google-noto-sans-cjk-ttc-fonts" in cs_install

@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::arch::{
-    CoreError, CoreResult, DistroId, SLIRP_HOST_GATEWAY_IP, ToolkitId,
+    CoreError, CoreResult, DistroId, SLIRP_HOST_GATEWAY_IP, ToolkitId, is_custom_desktop_package,
     normalize_and_validate_packages,
 };
 
@@ -81,7 +81,7 @@ pub const EMBEDDED_AGENT_SERVICE: &str =
 
 /// Revision stamped into `/var/lib/ntscvm/agent-rev` so already-provisioned VMs
 /// can seamlessly hot-sync updated embedded agent files on boot without re-provisioning.
-pub const EMBEDDED_AGENT_REV: &str = "0.3.0-r6";
+pub const EMBEDDED_AGENT_REV: &str = "0.3.0-r9";
 
 /// Crafted offline-safe `~/.zshrc` written to `/etc/skel/.zshrc`, `/root/.zshrc`, and user home.
 pub const DEFAULT_ZSHRC_CONTENT: &str = r#"# >>> tinsley-vm-zshrc v1
@@ -293,6 +293,58 @@ pub struct NoCloudSeedSpec {
     pub host_proxy_port: Option<u16>,
 }
 
+fn resolve_desktop_bridge_packages(distro: DistroId) -> Vec<String> {
+    if distro.pkg_manager() == "dnf" {
+        let cjk_font = if distro == DistroId::CentosStream9 {
+            "google-noto-sans-cjk-ttc-fonts"
+        } else {
+            "google-noto-sans-cjk-vf-fonts"
+        };
+        let mut v = vec![
+            "dbus-x11",
+            "adwaita-icon-theme",
+            "hicolor-icon-theme",
+            "librsvg2",
+            "xdg-utils",
+            "xdg-user-dirs",
+            "dejavu-sans-fonts",
+            "tigervnc-server",
+            "novnc",
+            "python3-websockify",
+            "xrdp",
+            "xorgxrdp",
+            cjk_font,
+        ];
+        if distro == DistroId::CentosStream9 {
+            v.push("xorg-x11-server-Xorg");
+        }
+        v.into_iter().map(String::from).collect()
+    } else {
+        vec![
+            "dbus-x11",
+            "x11-xserver-utils",
+            "adwaita-icon-theme",
+            "hicolor-icon-theme",
+            "librsvg2-common",
+            "gtk2-engines-pixbuf",
+            "xdg-utils",
+            "xdg-user-dirs",
+            "fonts-dejavu-core",
+            "fonts-wqy-microhei",
+            "tigervnc-standalone-server",
+            "tigervnc-common",
+            "tigervnc-tools",
+            "novnc",
+            "websockify",
+            "xrdp",
+            "xorgxrdp",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect()
+    }
+}
+
 /// Resolve distro-specific packages for a list of modular toolkits.
 pub fn resolve_toolkit_packages(distro: DistroId, toolkits: &[ToolkitId]) -> Vec<String> {
     let mut out = Vec::new();
@@ -382,15 +434,22 @@ pub fn resolve_toolkit_packages(distro: DistroId, toolkits: &[ToolkitId]) -> Vec
             ],
             (ToolkitId::Desktop, false) => {
                 let ff = distro.firefox_bin();
-                vec![
+                let mut v = vec![
                     "xfce4-session",
                     "xfwm4",
                     "xfdesktop4",
                     "xfce4-panel",
                     "xfce4-settings",
+                    "xfce4-whiskermenu-plugin",
+                    "xfce4-notifyd",
                     "thunar",
                     "xfce4-terminal",
                     "adwaita-icon-theme",
+                    "hicolor-icon-theme",
+                    "librsvg2-common",
+                    "gtk2-engines-pixbuf",
+                    "xdg-utils",
+                    "xdg-user-dirs",
                     "dbus-x11",
                     "x11-xserver-utils",
                     "tigervnc-standalone-server",
@@ -403,8 +462,32 @@ pub fn resolve_toolkit_packages(distro: DistroId, toolkits: &[ToolkitId]) -> Vec
                     "wireshark",
                     "wireshark-common",
                     ff,
+                    "fonts-dejavu-core",
                     "fonts-wqy-microhei",
-                ]
+                ];
+                match distro {
+                    DistroId::Debian13 => {
+                        v.extend([
+                            "desktop-base",
+                            "tango-icon-theme",
+                            "elementary-xfce-icon-theme",
+                            "greybird-gtk-theme",
+                        ]);
+                    }
+                    DistroId::Ubuntu2404 => {
+                        v.extend([
+                            "ubuntu-wallpapers",
+                            "yaru-theme-icon",
+                            "yaru-theme-gtk",
+                            "tango-icon-theme",
+                        ]);
+                    }
+                    DistroId::Kali => {
+                        v.extend(["kali-themes", "kali-themes-common", "papirus-icon-theme"]);
+                    }
+                    _ => {}
+                }
+                v
             }
             (ToolkitId::Desktop, true) => {
                 let cjk_font = if distro == DistroId::CentosStream9 {
@@ -420,13 +503,24 @@ pub fn resolve_toolkit_packages(distro: DistroId, toolkits: &[ToolkitId]) -> Vec
                     "xfce4-settings",
                     "Thunar",
                     "xfce4-terminal",
+                    "adwaita-icon-theme",
+                    "hicolor-icon-theme",
+                    "librsvg2",
+                    "xfce4-artwork",
+                    "desktop-backgrounds-compat",
+                    "xdg-utils",
+                    "xdg-user-dirs",
                     "dbus-x11",
                     "tigervnc-server",
                     "novnc",
                     "python3-websockify",
                     "xrdp",
                     "xorgxrdp",
+                    "dejavu-sans-fonts",
                 ];
+                if distro == DistroId::Fedora42 {
+                    v.push("fedora-backgrounds");
+                }
                 if distro == DistroId::CentosStream9 {
                     v.push("xorg-x11-server-Xorg");
                 }
@@ -648,9 +742,13 @@ pub fn render_provision_script(spec: &NoCloudSeedSpec, seed_port: u16, seed_toke
         }
     }
     let core_pkgs_space = core_pkgs.join(" ");
-    let has_desktop = spec.toolkits.contains(&ToolkitId::Desktop);
-    let desktop_pkgs_space = if has_desktop {
+    let has_custom_de = safe_custom.iter().any(|p| is_custom_desktop_package(p));
+    let has_explicit_desktop = spec.toolkits.contains(&ToolkitId::Desktop);
+    let has_desktop = has_explicit_desktop || has_custom_de;
+    let desktop_pkgs_space = if has_explicit_desktop {
         resolve_toolkit_packages(distro, &[ToolkitId::Desktop]).join(" ")
+    } else if has_custom_de {
+        resolve_desktop_bridge_packages(distro).join(" ")
     } else {
         String::new()
     };
@@ -870,10 +968,10 @@ if [ -n "{core_pkgs_space}" ]; then
   }}
 fi
 if [ -n "{desktop_pkgs_space}" ]; then
-  report_progress 4 6 "desktop" "Installing XFCE desktop, VNC, RDP & Wireshark"
-  apt-get install "${{APT_PROV_OPTS[@]}}" {desktop_pkgs_space} || {{
+  report_progress 4 6 "desktop" "Installing desktop environment, themes, VNC, RDP & Wireshark"
+  apt-get install "${{APT_PROV_OPTS[@]}}" -- {desktop_pkgs_space} || {{
     for P in {desktop_pkgs_space}; do
-      apt-get install "${{APT_PROV_OPTS[@]}}" "$P" || true
+      apt-get install "${{APT_PROV_OPTS[@]}}" -- "$P" || true
     done
   }}
 fi
@@ -904,10 +1002,10 @@ if [ -n "{core_pkgs_space}" ]; then
   }}
 fi
 if [ -n "{desktop_pkgs_space}" ]; then
-  report_progress 4 6 "desktop" "Installing XFCE desktop, VNC, RDP & Wireshark"
-  dnf install -y --allowerasing --skip-broken {desktop_pkgs_space} || {{
+  report_progress 4 6 "desktop" "Installing desktop environment, themes, VNC, RDP & Wireshark"
+  dnf install -y --allowerasing --skip-broken -- {desktop_pkgs_space} || {{
     for P in {desktop_pkgs_space}; do
-      dnf install -y --allowerasing "$P" || true
+      dnf install -y --allowerasing -- "$P" || true
     done
   }}
 fi
@@ -949,6 +1047,25 @@ fi
 systemctl disable xrdp-sesman || true
 mkdir -p "/home/${NTSCVM_USER}/Desktop"
 cp -f /etc/skel/Desktop/*.desktop "/home/${NTSCVM_USER}/Desktop/" || true
+chmod 0755 "/home/${NTSCVM_USER}/Desktop/"*.desktop 2>/dev/null || true
+if command -v gdk-pixbuf-query-loaders >/dev/null 2>&1; then
+  gdk-pixbuf-query-loaders --update-cache >/dev/null 2>&1 || true
+fi
+for LQ in /usr/lib/*/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders; do
+  if [ -x "$LQ" ]; then
+    "$LQ" --update-cache >/dev/null 2>&1 || true
+  fi
+done
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  for DIR in /usr/share/icons/*; do
+    if [ -f "$DIR/index.theme" ]; then
+      gtk-update-icon-cache -f -t "$DIR" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+if command -v xdg-user-dirs-update >/dev/null 2>&1; then
+  su -s /bin/sh "$NTSCVM_USER" -c 'xdg-user-dirs-update' >/dev/null 2>&1 || true
+fi
 "#
     } else {
         ""
@@ -1367,5 +1484,65 @@ mod tests {
         assert_eq!(evt.stage, "base");
 
         let _ = shutdown.send(());
+    }
+
+    #[test]
+    fn desktop_packages_include_icons_wallpapers_and_gnome_bridge() {
+        let deb = resolve_toolkit_packages(DistroId::Debian13, &[ToolkitId::Desktop]);
+        assert!(deb.contains(&"desktop-base".to_string()));
+        assert!(deb.contains(&"librsvg2-common".to_string()));
+        assert!(deb.contains(&"elementary-xfce-icon-theme".to_string()));
+        assert!(deb.contains(&"greybird-gtk-theme".to_string()));
+
+        let ubu = resolve_toolkit_packages(DistroId::Ubuntu2404, &[ToolkitId::Desktop]);
+        assert!(ubu.contains(&"ubuntu-wallpapers".to_string()));
+        assert!(ubu.contains(&"yaru-theme-icon".to_string()));
+        assert!(ubu.contains(&"yaru-theme-gtk".to_string()));
+
+        let kali = resolve_toolkit_packages(DistroId::Kali, &[ToolkitId::Desktop]);
+        assert!(kali.contains(&"kali-themes".to_string()));
+        assert!(kali.contains(&"papirus-icon-theme".to_string()));
+
+        let fed = resolve_toolkit_packages(DistroId::Fedora42, &[ToolkitId::Desktop]);
+        assert!(fed.contains(&"fedora-backgrounds".to_string()));
+        assert!(fed.contains(&"librsvg2".to_string()));
+        assert!(fed.contains(&"adwaita-icon-theme".to_string()));
+
+        // Requesting GNOME in custom_packages without ToolkitId::Desktop must auto-add VNC/xrdp bridge
+        let spec = NoCloudSeedSpec {
+            instance_id: "gnome-1".into(),
+            hostname: "ntscvm".into(),
+            guest_username: "ntsc".into(),
+            root_password: "".into(),
+            distro: DistroId::Debian13,
+            toolkits: vec![ToolkitId::NetCore],
+            custom_packages: vec!["gnome-core".into()],
+            ssh_public_keys: vec![],
+            rdp_password: "pw".into(),
+            host_proxy_port: None,
+        };
+        let script = render_provision_script(&spec, 18080, "tok");
+        assert!(script.contains("gnome-core"));
+        assert!(script.contains("tigervnc-standalone-server"));
+        assert!(script.contains("librsvg2-common"));
+        assert!(script.contains("gtk-update-icon-cache"));
+
+        // Requesting DNF MATE / LXQt session packages must also auto-add DNF VNC/xrdp bridge
+        for de_pkg in ["mate-session-manager", "lxqt-session", "xfce4-session"] {
+            let dnf_spec = NoCloudSeedSpec {
+                distro: DistroId::Fedora42,
+                custom_packages: vec![de_pkg.into()],
+                ..spec.clone()
+            };
+            let dnf_script = render_provision_script(&dnf_spec, 18080, "tok");
+            assert!(
+                dnf_script.contains("tigervnc-server"),
+                "expected DNF VNC bridge for {de_pkg}"
+            );
+            assert!(
+                dnf_script.contains("librsvg2"),
+                "expected DNF librsvg2 bridge for {de_pkg}"
+            );
+        }
     }
 }

@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use ntscvm_core::arch::{
     AgentTransport, CheckStatus, DistroId, ExecRequest, ImageTier, NetworkMode,
     PackageInstallRequest, PortForwardRule, Protocol, ResetMode, ToolkitId, VmLifecycle,
-    VmNetworkConfig, derive_subnet_gateway_dns,
+    VmNetworkConfig, derive_subnet_gateway_dns, is_custom_desktop_package,
 };
 use ntscvm_core::downloader::{
     ImageManifest, find_images_manifest_for_paths, is_real_hash_for, verify_file_hash,
@@ -717,7 +717,9 @@ async fn main() -> Result<()> {
                                     active.toolkits.push(*kit);
                                 }
                             }
-                            if parsed_kits.contains(&ToolkitId::Desktop) {
+                            let installed_de = parsed_kits.contains(&ToolkitId::Desktop)
+                                || resp.installed.iter().any(|p| is_custom_desktop_package(p));
+                            if installed_de {
                                 active.tier = ImageTier::Desktop;
                                 cfg_mut.tier = ImageTier::Desktop;
                             }

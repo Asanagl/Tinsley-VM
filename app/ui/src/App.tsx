@@ -5,12 +5,14 @@ import { useTheme } from './hooks/useTheme';
 import { useTelemetryHistory } from './hooks/useTelemetryHistory';
 import { useVmSnapshot } from './hooks/useVmSnapshot';
 import { useDeployQueue } from './hooks/useDeployQueue';
+import { useAppUpdater } from './hooks/useAppUpdater';
 import { ToastProvider, useToast } from './hooks/useToast';
 import { ipc } from './lib/ipc';
 import type { AppSnapshot, VmInstance, VmState } from './lib/types';
 import type { PageId } from './components/Sidebar';
 import { MobileBottomNav, MobileTopbar, Sidebar } from './components/Sidebar';
 import { ToastViewport } from './components/ToastViewport';
+import { UpdateDialog } from './components/UpdateDialog';
 import { OverviewPage } from './pages/OverviewPage';
 
 const TerminalPage = React.lazy(() =>
@@ -111,6 +113,14 @@ function AppInner({ initialPage }: { initialPage?: PageId } = {}) {
   const running = snapshot?.runtime.state === 'Running';
   const telemetrySamples = useTelemetryHistory(snapshot?.health ?? null, Boolean(running));
   const deployQueue = useDeployQueue(refresh);
+  const updater = useAppUpdater(snapshot, page, refresh);
+  const hasRunningVms = Boolean(
+    running ||
+      (snapshot?.instance_states &&
+        Object.values(snapshot.instance_states).some(
+          (st) => st === 'Running' || st === 'Starting' || st === 'Stopping'
+        ))
+  );
 
   const lang: 'zh-CN' | 'en-US' = i18n.language === 'en-US' ? 'en-US' : 'zh-CN';
 
@@ -207,6 +217,7 @@ function AppInner({ initialPage }: { initialPage?: PageId } = {}) {
         activeInstanceId={activeInstanceId}
         accel={accel}
         deployActiveCount={deployQueue.activeCount}
+        hasUpdateAvailable={updater.hasAvailableUpdate}
         onSwitchInstance={handleSwitchInstance}
         onNewInstance={handleNewInstance}
         collapsed={sidebarCollapsed}
@@ -317,6 +328,7 @@ function AppInner({ initialPage }: { initialPage?: PageId } = {}) {
                 <div key="settings" className="page-view">
                   <SettingsPage
                     snapshot={snapshot}
+                    updater={updater}
                     onRefresh={refresh}
                     onNavigate={setPage}
                   />
@@ -328,6 +340,18 @@ function AppInner({ initialPage }: { initialPage?: PageId } = {}) {
 
         <MobileBottomNav page={page} onSelect={setPage} />
       </div>
+
+      <UpdateDialog
+        open={updater.promptOpen}
+        result={updater.result}
+        installing={updater.installing}
+        progress={updater.progress}
+        error={updater.error}
+        hasRunningVms={hasRunningVms}
+        onInstall={() => void updater.installNow()}
+        onDismiss={updater.dismissPrompt}
+        onSkip={(ver) => void updater.skipVersion(ver)}
+      />
     </div>
   );
 }
