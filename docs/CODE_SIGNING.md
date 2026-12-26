@@ -1,10 +1,12 @@
 # Windows Code Signing, Updater Signatures & Build Provenance
 
-Tinsley-VM supports **unsigned development builds** (for local contributors and fork CI) and **verified signed production releases** combining:
+Official `v0.3.0` builds ship **unsigned Windows executables** verified via **`SHA256SUMS.txt`** and free **GitHub Artifact Attestations** (Sigstore build provenance via `actions/attest-build-provenance@v2`). The built-in updater enforces fail-closed SHA-256 verification on unsigned releases.
 
-1. **Windows Authenticode signing** (via **SignPath Foundation**, **Azure Trusted Signing**, or a **PFX certificate**) — signs both inner project binaries (`tinsley-vm.exe`, `tinsley.exe`) and the outer installer (`Tinsley-VM_<ver>_x64-setup.exe` / optional `.msix`).
-2. **Tauri v2 minisign updater signatures** (`tauri-plugin-updater`, Ed25519 `.sig` + `latest.json`).
-3. **GitHub Artifact Attestations** (free Sigstore build provenance via `actions/attest-build-provenance@v2`).
+`.github/workflows/release.yml` also retains optional CI support for **verified signed production releases** whenever signing secrets are configured:
+
+1. **Windows Authenticode signing** (optional: **SignPath Foundation**, **Azure Trusted Signing**, or a **PFX certificate**) — signs both inner project binaries (`tinsley-vm.exe`, `tinsley.exe`) and the outer installer (`Tinsley-VM_<ver>_x64-setup.exe` / optional `.msix`).
+2. **Tauri v2 minisign updater signatures** (optional: `tauri-plugin-updater`, Ed25519 `.sig` + `latest.json`).
+3. **GitHub Artifact Attestations** (enabled by default on every release via `actions/attest-build-provenance@v2`).
 
 > **Sign Your Own Binaries Only**: `.github/workflows/release.yml` submits **only** binaries compiled directly from this repository (`tinsley-vm.exe`, `tinsley.exe`, `Tinsley-VM_<ver>_x64-setup.exe`, and optional `.msix`). Upstream QEMU binaries under `runtime/qemu/` are **never** submitted for signing.
 
@@ -15,15 +17,15 @@ Tinsley-VM supports **unsigned development builds** (for local contributors and 
 `.github/workflows/release.yml` selects the signing provider in priority order: **`signpath` > `azure` > `pfx` > `none`**.  
 To make a release job fail closed if no provider is configured, either trigger `workflow_dispatch` with `require_signing=true` or set the repository variable `REQUIRE_RELEASE_SIGNING=true`.
 
-### Option A: SignPath Foundation (Recommended for Open Source — Free)
+### Option A: SignPath Foundation (Optional Future Configuration — Free for Open Source)
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+Not currently active on official `v0.3.0` releases. If enabled in the future:
 
-1. Ensure the public Code Signing Policy in [`README.md`](../README.md#code-signing-policy--代码签名政策) stays up to date and GitHub 2FA is enabled on all maintainer accounts.
+1. Add SignPath Foundation's required public Code Signing Policy section (including attribution, team roles, 2FA, privacy, and uninstall disclosures) to `README.md` before applying.
 2. Apply at [SignPath Foundation Open Source](https://about.signpath.io/product/open-source) with:
    - Repository URL: `https://github.com/Asanagl/Tinsley-VM`
    - License: `MIT`
-   - Code signing policy URL: `https://github.com/Asanagl/Tinsley-VM#code-signing-policy--代码签名政策`
+   - Code signing policy URL: link to the published policy section in `README.md`
    - Build system: GitHub Actions (`windows-latest`, `.github/workflows/release.yml`)
 3. In the SignPath dashboard, install the SignPath GitHub App on `Asanagl/Tinsley-VM` and configure:
    - **Project**: slug `tinsley-vm` (or override via `SIGNPATH_PROJECT_SLUG`)

@@ -2,8 +2,6 @@
 
 Windows x64 本地多发行版 Linux 网络与安全实验虚拟机（Tauri v2 · Rust · QEMU 11.1/WHPX · `libslirp` · Python Guest Agent）。
 
-> **Pre-release**：当前预发布版本为 **`v0.3.0-beta.1`**；正式版 `v0.3.0` 已完成发布前代码与安全审计，正等待接入 SignPath Foundation 开源代码签名证书后发布。
-
 ---
 
 ## 界面预览
@@ -20,14 +18,14 @@ Windows x64 本地多发行版 Linux 网络与安全实验虚拟机（Tauri v2 �
 
 - **五发行版自动装机与隔离存储**：`debian13` / `ubuntu2404` / `centos_stream9` / `fedora42` / `kali`。通过官方校验和拉取（支持直连/代理切换与 Range 断点续传）或离线导入镜像，本地 NoCloud HTTP 种子服务自动注入 Guest Agent 与工具包。每实例独占 `vm/<id>/{system,home}.qcow2`。
 - **并发多实例与部署队列**：真多 VM 并发运行（`switch_instance` 不中断后台运行实例）；应用级 FIFO 部署队列（跨页面持久、实时日志流、取消/重试）。
-- **VMware 风格高级网络**：每实例独立配置 `nat`（SLIRP 共享宿主机出口）、`sandbox`（SLIRP `restrict=on` 断外网隔离）、`custom_lan`（自定义 RFC1984 `/24` 段与静态 IP、冲突检测、本机 UDP 二层学习交换机跨 VM 互通）；支持 QMP `hostfwd_add`/`hostfwd_remove` 热增删转发与 `/proc/net` 监听端口自动发现。
-- **工具包与任意软件包安装**：内置 `net_core`、`packet_sec`、`web_lab`、`dev_build`、`desktop` 五组跨 `apt`/`dnf` 工具包；支持单工具点选及包管理器在线搜索/安装任意包（严格正则校验 + `--` 参数分隔）。
-- **终端、桌面与文件**：默认 `zsh`（自动补全、语法高亮、`fzf`、`vcs_info`），内嵌多标签 `xterm.js`（`@xterm/addon-search`、`web-links`、10k 回滚、命令示例抽屉）与原生 Windows Terminal SSH；内嵌 `noVNC` XFCE4 桌面 + 原生 `mstsc.exe` RDP；支持文件浏览/传输与边界 `tcpdump` `.pcapng` 抓包导出。
-- **账号、诊断与双主题 UI**：创建时可自定义 Linux 用户名与 `root` 密码（缺省 `Tinsley-VM-[Model]-[N]` 与 16-hex CSPRNG 密码，支持运行中同步修改 `root` 密码）；实时 `Host / Guest / Serial` 日志脱敏与 6 类故障诊断卡片（一键提权开启 WHPX、代理探测、缓存清理、诊断包导出）；Paper & Cobalt Atelier / Midnight Coat & Brass 双主题，全局 Toast 与进行中反馈。
+- **VMware 风格高级网络**：每实例独立配置 `nat`（SLIRP 共享宿主机出口）、`sandbox`（SLIRP `restrict=on` 断外网隔离）、`custom_lan`（自定义 RFC1918 `/24` 段与静态 IP、冲突检测、本机 UDP 二层学习交换机跨 VM 互通）；支持 QMP `hostfwd_add`/`hostfwd_remove` 热增删转发与 `/proc/net` 监听端口自动发现。
+- **工具包、可编辑预设与多桌面环境**：内置 `net_core`、`packet_sec`、`web_lab`、`dev_build`、`desktop` 五组跨 `apt`/`dnf` 工具包，每发行版提供 4 档可编辑预设（含 Kali 精简 / Top 10 / 完整无桌面 / 完整桌面）与全视口列表式 `PackagePickerModal`（支持在线包管理器搜索）；支持多发行版默认图标/壁纸/SVG 渲染及 `XFCE4 / GNOME / KDE / MATE / LXQt` 动态切换。
+- **终端、桌面与文件**：默认 `zsh`（自动补全、语法高亮、`fzf`、`vcs_info`），内嵌多标签 `xterm.js`（`@xterm/addon-search`、`web-links`、10k 回滚、命令示例抽屉）与原生 Windows Terminal SSH；内嵌 `noVNC` 桌面 + 原生 `mstsc.exe` RDP；支持文件浏览/传输与边界 `tcpdump` `.pcapng` 抓包导出。
+- **账号、更新、诊断与双主题 UI**：创建时可自定义 Linux 用户名与 `root` 密码（缺省 `Tinsley-VM-[Model]-[N]` 与 16-hex CSPRNG 密码，支持运行中同步修改 `root` 密码）；NSIS 安装向导原生前置依赖检测；自动向 GitHub Releases 检查更新（HTTPS/重定向白名单 + Fail-closed SHA-256 校验，由用户自主决定更新）；实时 `Host / Guest / Serial` 日志脱敏与 6 类故障诊断卡片（一键提权开启 WHPX、代理探测、缓存清理、诊断包导出）；Paper & Cobalt Atelier / Midnight Coat & Brass 双主题，全局 Toast 与进行中反馈。
 
 | 发行版 ID | 系统 | 包管理器 | 镜像来源 |
 | :--- | :--- | :--- | :--- |
-| `debian13` | Debian 13 (Trixie) | `apt` | Release 预构建 / GenericCloud |
+| `debian13` | Debian 13 (Trixie) | `apt` | GenericCloud (NoCloud) |
 | `ubuntu2404` | Ubuntu 24.04 LTS | `apt` | TUNA / USTC / 官方 |
 | `centos_stream9` | CentOS Stream 9 | `dnf` | CentOS 官方 |
 | `fedora42` | Fedora Cloud 42 | `dnf` | TUNA / USTC / 官方 |
@@ -138,26 +136,15 @@ cargo xtask package-qemu-runtime
 
 ---
 
-## Code Signing Policy / 代码签名政策
+## 发布校验与隐私说明
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-本项目的免费 Windows 代码签名服务由 [SignPath.io](https://signpath.io/) 提供，代码签名证书由 [SignPath Foundation](https://signpath.org/) 签发。
-
-### Team Roles / 团队角色
-
-- **Committers & Reviewers / 提交者与审查者**：[`@Asanagl`](https://github.com/Asanagl)（及经批准的 PR 维护者）。所有代码与发布配置变更均通过 Issue → Pull Request → GitHub Actions CI → 独立审计流程合入 `main`。
-- **Approvers / 签名审批者**：[`@Asanagl`](https://github.com/Asanagl)。所有 GitHub 账户与 SignPath 审批账户均强制启用双重认证（2FA）。
-
-### Signing Scope / 签名范围
-
-- 仅对本仓库源代码经 GitHub Actions（`.github/workflows/release.yml`）直接构建的原创产物签名：`tinsley-vm.exe`、`tinsley.exe`、`Tinsley-VM_<ver>_x64-setup.exe` 以及（配置后）`.msix`。
-- 第三方上游二进制（如内置 QEMU 运行时）**不会**提交至 SignPath 签名。
-
-### Privacy & Uninstall Policy / 隐私与卸载说明
-
-- **隐私**：零遥测、零后台统计、零广告或隐蔽联网行为；所有网络请求仅在用户主动操作或开启设置时触发（下载 Linux 官方云镜像、虚拟机内 APT/DNF 包管理、以及向 GitHub Releases 检查更新）。
-- **卸载**：提供标准每用户 NSIS 卸载程序，已注册至 Windows「设置 → 应用 → 已安装的应用」，卸载时不会静默残留后台服务。
+- **完整性与来源校验**：官方 Release 默认构建未签名 Windows 安装包（未启用 Authenticode 证书），请使用随附的 `SHA256SUMS.txt` 或免费 GitHub Sigstore 构建来源证明校验产物完整性：
+  ```powershell
+  Get-FileHash .\Tinsley-VM_0.3.0_x64-setup.exe -Algorithm SHA256
+  gh attestation verify .\Tinsley-VM_0.3.0_x64-setup.exe --repo Asanagl/Tinsley-VM
+  ```
+- **内置更新校验**：应用内 GitHub Releases 自动更新器强制执行 HTTPS + GitHub 主机白名单（含重定向跳数校验）与 Fail-closed SHA-256 校验；如需可选 Authenticode / Tauri Ed25519 签名流水线配置，见 [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)。
+- **隐私与卸载**：零遥测、零后台统计、零广告或隐蔽联网行为；所有网络请求仅在用户主动操作或开启设置时触发（下载 Linux 官方云镜像、虚拟机内 APT/DNF 包管理、以及向 GitHub Releases 检查更新）。提供标准每用户 NSIS 卸载程序，已注册至 Windows「设置 → 应用 → 已安装的应用」。
 
 ---
 
