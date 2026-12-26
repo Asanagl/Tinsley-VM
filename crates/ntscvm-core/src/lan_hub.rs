@@ -15,6 +15,8 @@ use tokio::task::JoinHandle;
 
 use crate::arch::{CoreError, CoreResult};
 
+const MAX_MAC_TABLE_ENTRIES: usize = 1024;
+
 struct SegmentEntry {
     hub_port: u16,
     peers: Arc<RwLock<HashMap<String, SocketAddr>>>,
@@ -167,9 +169,12 @@ async fn run_switch_loop(
         let mut src_mac = [0u8; 6];
         src_mac.copy_from_slice(&frame[6..12]);
 
-        {
+        let src_is_unicast = (src_mac[0] & 1) == 0 && src_mac != [0u8; 6];
+        if src_is_unicast {
             let mut macs = mac_table.write().await;
-            macs.insert(src_mac, src_addr);
+            if macs.contains_key(&src_mac) || macs.len() < MAX_MAC_TABLE_ENTRIES {
+                macs.insert(src_mac, src_addr);
+            }
         }
 
         let is_group = (dst_mac[0] & 1) == 1;
@@ -276,5 +281,110 @@ mod tests {
         assert_eq!(hub.active_segment_count().await, 1);
         hub.leave_all_for("vm-c").await;
         assert_eq!(hub.active_segment_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn ignores_multicast_zero_src_mac_and_caps_mac_table() {
+        let hub = LanHubManager::new();
+        let sock_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let mac_a = [0x52, 0x54, 0x01, 0x00, 0x00, 0x0a];
+        let mac_b = [0x52, 0x54, 0x01, 0x00, 0x00, 0x0b];
+        let zero_mac = [0u8; 6];
+        let mcast_mac = [0x01, 0x00, 0x5e, 0x00, 0x00, 0x01];
+
+        let hub_port = hub
+            .join_segment(
+                "flood-lab",
+                "vm-a",
+                sock_a.local_addr().unwrap().port(),
+                mac_a,
+            )
+            .await
+            .unwrap();
+        hub.join_segment(
+            "flood-lab",
+            "vm-b",
+            sock_b.local_addr().unwrap().port(),
+            mac_b,
+        )
+        .await
+        .unwrap();
+
+        // Send invalid source MACs (all-zero and multicast)
+        sock_a
+            .send_to(
+                &eth_frame([0xff; 6], zero_mac, b"zero"),
+                ("127.0.0.1", hub_port),
+            )
+            .await
+            .unwrap();
+        sock_a
+            .send_to(
+                &eth_frame([0xff; 6], mcast_mac, b"mcast"),
+                ("127.0.0.1", hub_port),
+            )
+            .await
+            .unwrap();
+
+        // Flood with MAX_MAC_TABLE_ENTRIES + 64 unique forged unicast source MACs
+        for i in 0..(MAX_MAC_TABLE_ENTRIES + 64) {
+            let forged = [
+                0x02,
+                0xaa,
+                ((i >> 24) & 0xff) as u8,
+                ((i >> 16) & 0xff) as u8,
+                ((i >> 8) & 0xff) as u8,
+                (i & 0xff) as u8,
+            ];
+            sock_a
+                .send_to(&eth_frame(mac_b, forged, b"f"), ("127.0.0.1", hub_port))
+                .await
+                .unwrap();
+        }
+
+        // Send a final sentinel frame and wait for peer B to receive it so hub processed prior bursts
+        let sentinel = eth_frame(mac_b, mac_a, b"sentinel-done");
+        sock_a
+            .send_to(&sentinel, ("127.0.0.1", hub_port))
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let (n, _) = tokio::time::timeout(remaining, sock_b.recv_from(&mut buf))
+                .await
+                .expect("timed out waiting for sentinel frame")
+                .unwrap();
+            if &buf[..n] == sentinel.as_slice() {
+                break;
+            }
+        }
+
+        let mac_table = {
+            let guard = hub.segments.lock().await;
+            Arc::clone(&guard.get("flood-lab").unwrap().mac_table)
+        };
+        let macs = mac_table.read().await;
+        assert!(
+            !macs.contains_key(&zero_mac),
+            "zero src MAC must not be learned"
+        );
+        assert!(
+            !macs.contains_key(&mcast_mac),
+            "multicast src MAC must not be learned"
+        );
+        assert!(
+            macs.len() <= MAX_MAC_TABLE_ENTRIES,
+            "mac_table len {} exceeded cap {}",
+            macs.len(),
+            MAX_MAC_TABLE_ENTRIES
+        );
+        drop(macs);
+
+        hub.leave_all_for("vm-a").await;
+        hub.leave_all_for("vm-b").await;
     }
 }

@@ -1,23 +1,21 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Download,
   Package,
-  Plus,
   RefreshCw,
   Rocket,
-  Search,
   SlidersHorizontal,
-  X,
 } from 'lucide-react';
 import type {
   AppSnapshot,
+  DistroId,
   PackageCatalogResponse,
   PackageInstallResponse,
-  PackageSearchItem,
 } from '../lib/types';
-import { ipc, parsePackageInput } from '../lib/ipc';
+import { ipc } from '../lib/ipc';
 import { useToast } from '../hooks/useToast';
+import { PackagePickerModal } from '../components/PackagePickerModal';
 import type { PageId } from '../components/Sidebar';
 
 interface ToolsPageProps {
@@ -36,11 +34,7 @@ export const ToolsPage: React.FC<ToolsPageProps> = React.memo(({ snapshot, onRef
   const [catalog, setCatalog] = useState<PackageCatalogResponse | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [customPackages, setCustomPackages] = useState<string[]>([]);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [pkgQuery, setPkgQuery] = useState('');
-  const [searchResults, setSearchResults] = useState<PackageSearchItem[] | null>(null);
-  const [searching, setSearching] = useState(false);
-  const [pkgError, setPkgError] = useState<string | null>(null);
+  const [pkgModalOpen, setPkgModalOpen] = useState(false);
 
   const [loading, setLoading] = useState(false);
   const [installing, setInstalling] = useState(false);
@@ -76,9 +70,7 @@ export const ToolsPage: React.FC<ToolsPageProps> = React.memo(({ snapshot, onRef
     setCatalog(null);
     setSelected([]);
     setCustomPackages([]);
-    setSearchResults(null);
-    setPkgQuery('');
-    setPkgError(null);
+    setPkgModalOpen(false);
     setInstallResult(null);
     setMirrorNotice(null);
     setErrorMsg(null);
@@ -91,38 +83,25 @@ export const ToolsPage: React.FC<ToolsPageProps> = React.memo(({ snapshot, onRef
     setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
-  const toggleCustomPackage = (pkg: string) => {
-    setCustomPackages((prev) =>
-      prev.includes(pkg) ? prev.filter((x) => x !== pkg) : [...prev, pkg].slice(0, 64)
-    );
-  };
+  const handleRepoSearch = useCallback(async (query: string) => {
+    const resp = await ipc.searchPackages(query, 25);
+    return resp.results;
+  }, []);
 
-  const handleAddDirectPackages = () => {
-    const { valid, invalid } = parsePackageInput(pkgQuery);
-    if (invalid.length > 0) {
-      setPkgError(t('wizard.customPkgInvalid', { names: invalid.join(', ') }));
-      return;
+  const installedPackages = useMemo(() => {
+    const set = new Set<string>();
+    if (!catalog) return set;
+    for (const kit of catalog.toolkits) {
+      for (const pkg of kit.packages) {
+        if (!kit.missing_packages.includes(pkg)) {
+          set.add(pkg);
+        }
+      }
     }
-    if (valid.length === 0) return;
-    setPkgError(null);
-    setCustomPackages((prev) => Array.from(new Set([...prev, ...valid])).slice(0, 64));
-    setPkgQuery('');
-  };
+    return set;
+  }, [catalog]);
 
-  const handleSearch = async () => {
-    const q = pkgQuery.trim();
-    if (!q || searching) return;
-    setSearching(true);
-    setPkgError(null);
-    try {
-      const resp = await ipc.searchPackages(q, 25);
-      setSearchResults(resp.results);
-    } catch (e) {
-      setPkgError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSearching(false);
-    }
-  };
+  const activeDistro = (catalog?.distro ?? snapshot.runtime.distro ?? 'debian13') as DistroId;
 
   const handleInstall = async () => {
     if (probingMirror || installing) return;
@@ -264,9 +243,8 @@ export const ToolsPage: React.FC<ToolsPageProps> = React.memo(({ snapshot, onRef
           <div className="btn-group">
             <button
               type="button"
-              className={`btn btn-sm ${advancedOpen ? 'btn-primary' : ''}`}
-              aria-expanded={advancedOpen}
-              onClick={() => setAdvancedOpen((v) => !v)}
+              className={`btn btn-sm ${customPackages.length > 0 ? 'btn-primary' : ''}`}
+              onClick={() => setPkgModalOpen(true)}
             >
               <SlidersHorizontal size={13} />
               <span>
@@ -323,151 +301,44 @@ export const ToolsPage: React.FC<ToolsPageProps> = React.memo(({ snapshot, onRef
           })}
         </div>
 
-        {advancedOpen && (
-          <div className="advanced-pkg-panel">
-            <div className="field-label" style={{ marginBottom: 6 }}>
-              {t('tools.searchTitle', { mgr: catalog?.pkg_manager ?? 'apt' })}
+        {customPackages.length > 0 && (
+          <div className="queued-pkg-strip">
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', minWidth: 0 }}>
+              {t('tools.queuedTitle', { count: customPackages.length })}
+              {' · '}
+              <span className="font-mono-code" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                {customPackages.slice(0, 6).join(', ')}
+                {customPackages.length > 6 ? ` +${customPackages.length - 6}` : ''}
+              </span>
             </div>
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <input
-                type="text"
-                className="field-input font-mono-code"
-                style={{ flex: 1, minWidth: 200 }}
-                value={pkgQuery}
-                onChange={(e) => {
-                  setPkgQuery(e.target.value);
-                  setPkgError(null);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    void handleSearch();
-                  }
-                }}
-                placeholder={t('tools.searchPlaceholder')}
-                aria-label={t('tools.searchPlaceholder')}
-              />
+            <div className="btn-group">
               <button
                 type="button"
-                className="btn btn-sm"
-                disabled={searching || !pkgQuery.trim()}
-                onClick={() => void handleSearch()}
+                className="btn btn-sm btn-ghost"
+                onClick={() => setCustomPackages([])}
               >
-                <Search size={13} />
-                <span>{searching ? t('tools.searching') : t('tools.searchBtn')}</span>
+                {t('pkgPicker.clearBtn')}
               </button>
               <button
                 type="button"
                 className="btn btn-sm"
-                disabled={!pkgQuery.trim()}
-                onClick={handleAddDirectPackages}
+                onClick={() => setPkgModalOpen(true)}
               >
-                <Plus size={13} />
-                <span>{t('tools.addDirectBtn')}</span>
+                {t('preset.editBtn')}
               </button>
             </div>
-
-            {pkgError && (
-              <div className="field-error" role="alert" style={{ marginTop: 6 }}>
-                {pkgError}
-              </div>
-            )}
-
-            {searchResults !== null && (
-              <div className="pkg-search-list" style={{ marginTop: 10 }}>
-                {searchResults.length === 0 ? (
-                  <div style={{ padding: 12, fontSize: 12, color: 'var(--text-muted)' }}>
-                    {t('tools.searchEmpty')}
-                  </div>
-                ) : (
-                  searchResults.map((item) => {
-                    const queued = customPackages.includes(item.name);
-                    return (
-                      <div key={item.name} className="pkg-search-row">
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div className="font-mono-code" style={{ fontSize: 12, fontWeight: 600 }}>
-                            {item.name}
-                          </div>
-                          <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                            {item.summary}
-                          </div>
-                        </div>
-                        {item.installed ? (
-                          <span className="tag-subtle tag-ok">{t('tools.installed')}</span>
-                        ) : (
-                          <button
-                            type="button"
-                            className={`btn btn-xs ${queued ? 'btn-primary' : ''}`}
-                            onClick={() => toggleCustomPackage(item.name)}
-                          >
-                            {queued ? t('tools.selectedTag') : t('tools.selectPkgBtn')}
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            )}
-
-            {catalog && catalog.toolkits.length > 0 && (
-              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                <div className="field-label" style={{ marginBottom: 8 }}>
-                  {t('tools.singlePickTitle')}
-                </div>
-                <div className="section-gap" style={{ gap: 10 }}>
-                  {catalog.toolkits.map((kit) => (
-                    <div key={`adv-${kit.id}`}>
-                      <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
-                        {t(`toolkit.${kit.id}`, { defaultValue: kit.name })}
-                      </div>
-                      <div className="pkg-chip-grid">
-                        {kit.packages.map((pkg) => {
-                          const isInstalled = !kit.missing_packages.includes(pkg);
-                          const queued = customPackages.includes(pkg);
-                          return (
-                            <button
-                              key={`${kit.id}-${pkg}`}
-                              type="button"
-                              disabled={isInstalled}
-                              className={`pkg-chip font-mono-code${queued ? ' selected' : ''}`}
-                              aria-pressed={queued}
-                              onClick={() => toggleCustomPackage(pkg)}
-                            >
-                              {isInstalled ? `${pkg} ✓` : pkg}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {customPackages.length > 0 && (
-              <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                  {t('tools.queuedTitle', { count: customPackages.length })}
-                </div>
-                <div className="pkg-chip-grid">
-                  {customPackages.map((pkg) => (
-                    <button
-                      key={`q-${pkg}`}
-                      type="button"
-                      className="pkg-chip font-mono-code selected"
-                      aria-label={`${t('ports.deleteBtn')} ${pkg}`}
-                      onClick={() => toggleCustomPackage(pkg)}
-                    >
-                      <span>{pkg}</span>
-                      <X size={11} />
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
           </div>
         )}
+
+        <PackagePickerModal
+          open={pkgModalOpen}
+          distro={activeDistro}
+          selectedPackages={customPackages}
+          onChangePackages={setCustomPackages}
+          installedPackages={installedPackages}
+          onRepoSearch={handleRepoSearch}
+          onClose={() => setPkgModalOpen(false)}
+        />
       </section>
 
       {installResult && (

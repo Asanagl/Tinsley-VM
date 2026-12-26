@@ -77,3 +77,22 @@ async def test_auth_unconfigured_returns_503(tmp_path: Path) -> None:
     async with TestClient(TestServer(app)) as client:
         resp = await client.get("/v1/healthz")
         assert resp.status == 503
+
+
+async def test_auth_non_ascii_tokens_return_401(tmp_path: Path) -> None:
+    cfg = RuntimeConfig(agent_token="top-secret", home_root=tmp_path)
+    app = create_app(cfg)
+    async with TestClient(TestServer(app)) as client:
+        # latin-1 representable non-ASCII header value
+        resp_header = await client.get(
+            "/v1/healthz",
+            headers={"Authorization": "Bearer café-token"},
+        )
+        assert resp_header.status == 401
+
+        # Full UTF-8 non-ASCII query token on /v1/pty
+        resp_query = await client.get(
+            "/v1/pty",
+            params={"token": "令牌-non-ascii"},
+        )
+        assert resp_query.status == 401

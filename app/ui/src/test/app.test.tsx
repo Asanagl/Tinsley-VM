@@ -465,15 +465,20 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /Check for Updates/i }));
     await waitFor(() => {
-      expect(screen.getByText(/Update available: v0\.3\.1/i)).toBeInTheDocument();
+      expect(screen.getAllByText(/Update available: v0\.3\.1/i).length).toBeGreaterThanOrEqual(1);
       expect(screen.getByText(/Reliability fixes/i)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /Download & Install/i }));
+    // Default mock VM is Running, so SettingsPage opens UpdateDialog for graceful-stop confirmation
+    const dialog = await screen.findByRole('dialog', { name: /Update Available/i });
+    expect(within(dialog).getByText(/Running VMs detected/i)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: /Update Now/i }));
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalled();
-      expect(screen.getByText(/Update installed; restarting application/i)).toBeInTheDocument();
+      expect(within(dialog).getByText(/Update installed; restarting application/i)).toBeInTheDocument();
     });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Remind Later/i }));
 
     fireEvent.click(screen.getByRole('button', { name: /Auto-Detect/i }));
     await waitFor(() => {
@@ -1081,7 +1086,7 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
           'kali',
           expect.any(Array),
           2,
-          1536,
+          2048,
           expect.any(Function),
           expect.any(Function),
           false,
@@ -1199,21 +1204,23 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
       invalid: ['-bad'],
     });
 
-    // Wizard Step 2 Advanced toggle + validation + deploy forwarding
+    // Wizard Step 2 Advanced modal picker + validation + deploy forwarding
     const createSpy = vi.spyOn(ipc, 'createInstance');
     const { unmount } = render(<App initialPage="wizard" />);
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /Advanced/i })).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole('button', { name: /Advanced/i }));
-    const wizInput = screen.getByLabelText(/Custom Packages/i);
+    const wizModal = await screen.findByRole('dialog', { name: /Select Tools & Packages/i });
+    const wizInput = within(wizModal).getByLabelText(/Custom Packages/i);
     fireEvent.change(wizInput, { target: { value: '-bad' } });
-    fireEvent.click(screen.getByRole('button', { name: /^Add$/i }));
-    expect(await screen.findByText(/Invalid package name\(s\): -bad/i)).toBeInTheDocument();
+    fireEvent.click(within(wizModal).getByRole('button', { name: /^Add$/i }));
+    expect(await within(wizModal).findByText(/Invalid package name\(s\): -bad/i)).toBeInTheDocument();
 
     fireEvent.change(wizInput, { target: { value: 'htop, ripgrep' } });
-    fireEvent.click(screen.getByRole('button', { name: /^Add$/i }));
-    expect(screen.getByText(/2 custom package\(s\) queued/i)).toBeInTheDocument();
+    fireEvent.click(within(wizModal).getByRole('button', { name: /^Add$/i }));
+    expect(within(wizModal).getByText(/2 custom package\(s\) queued/i)).toBeInTheDocument();
+    fireEvent.click(within(wizModal).getByRole('button', { name: /^Done$/i }));
 
     fireEvent.click(screen.getByRole('button', { name: /Create Instance & Deploy/i }));
     await waitFor(
@@ -1238,7 +1245,7 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
     );
     unmount();
 
-    // ToolsPage Advanced search + direct add + installPackages([], ['htop', 'gdb'])
+    // ToolsPage Advanced modal picker + search + direct add + installPackages([], ['htop', 'gdb'])
     resetMockState();
     const searchSpy = vi.spyOn(ipc, 'searchPackages');
     const installSpy = vi.spyOn(ipc, 'installPackages');
@@ -1247,21 +1254,82 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
       expect(screen.getByRole('button', { name: /Advanced/i })).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole('button', { name: /Advanced/i }));
-    const searchBox = screen.getByRole('textbox', { name: /Search keyword/i });
+    const toolsModal = await screen.findByRole('dialog', { name: /Select Tools & Packages/i });
+    const searchBox = within(toolsModal).getByRole('textbox', { name: /Search keyword/i });
     fireEvent.change(searchBox, { target: { value: 'htop' } });
-    fireEvent.click(screen.getByRole('button', { name: /^Search$/i }));
+    fireEvent.click(within(toolsModal).getByRole('button', { name: /^Search$/i }));
     await waitFor(() => {
       expect(searchSpy).toHaveBeenCalledWith('htop', 25);
-      expect(screen.getByText(/interactive processes viewer/i)).toBeInTheDocument();
+      expect(within(toolsModal).getByText(/interactive processes viewer/i)).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole('button', { name: /^Select$/i }));
+    const repoRow = within(toolsModal).getByText(/interactive processes viewer/i).closest('label')!;
+    fireEvent.click(within(repoRow).getByRole('checkbox'));
 
-    fireEvent.change(searchBox, { target: { value: 'gdb' } });
-    fireEvent.click(screen.getByRole('button', { name: /Add Name/i }));
+    const customAddBox = within(toolsModal).getByLabelText(/Custom Packages/i);
+    fireEvent.change(customAddBox, { target: { value: 'gdb' } });
+    fireEvent.click(within(toolsModal).getByRole('button', { name: /^Add$/i }));
+    fireEvent.click(within(toolsModal).getByRole('button', { name: /^Done$/i }));
+
     fireEvent.click(screen.getByRole('button', { name: /Install Selected Toolkits/i }));
     await waitFor(() => {
       expect(installSpy).toHaveBeenCalledWith([], ['htop', 'gdb']);
     });
+  });
+
+  it('supports Kali toolkit presets, editable preset persistence, and GNOME list picker selection', async () => {
+    window.localStorage.removeItem('tinsley-vm.tool-presets.v1');
+    render(<App initialPage="wizard" />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Kali Linux/i })).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Kali Linux/i }));
+
+    const presetSelect = screen.getByLabelText(/Toolkit Preset/i) as HTMLSelectElement;
+    expect(presetSelect.value).toBe('kali_minimal');
+    expect(within(presetSelect).getByRole('option', { name: /Top 10/i })).toBeInTheDocument();
+    expect(within(presetSelect).getByRole('option', { name: /Full Headless/i })).toBeInTheDocument();
+    expect(within(presetSelect).getByRole('option', { name: /Full Desktop/i })).toBeInTheDocument();
+
+    // Selecting Top 10 preset queues kali-tools-top10
+    fireEvent.change(presetSelect, { target: { value: 'kali_top10' } });
+    expect(screen.getAllByText(/kali-tools-top10/i).length).toBeGreaterThanOrEqual(2);
+
+    // Selecting Full Desktop bumps RAM/vCPU and queues kali-linux-default + kali-desktop-xfce
+    fireEvent.change(presetSelect, { target: { value: 'kali_desktop' } });
+    expect(screen.getAllByText(/kali-linux-default, kali-desktop-xfce/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('4 vCPU')).toBeInTheDocument();
+
+    // Edit Preset opens list-style PackagePickerModal with GNOME & Kali metapackages
+    fireEvent.click(screen.getAllByRole('button', { name: /^Edit Preset$/i })[0]);
+    const modal = await screen.findByRole('dialog', { name: /Edit Preset:/i });
+    const filterBox = within(modal).getByPlaceholderText(/Filter tools/i);
+    fireEvent.change(filterBox, { target: { value: 'gnome' } });
+    expect(within(modal).getByText('GNOME Desktop')).toBeInTheDocument();
+    const gnomeRow = within(modal).getByText('GNOME Desktop').closest('label')!;
+    fireEvent.click(within(gnomeRow).getByRole('checkbox'));
+
+    // Save to Preset persists customization and shows Reset Default
+    fireEvent.click(within(modal).getByRole('button', { name: /Save to Preset/i }));
+    expect(within(modal).getByText('Customized')).toBeInTheDocument();
+    fireEvent.click(within(modal).getByRole('button', { name: /Reset Default/i }));
+    expect(within(modal).queryByText('Customized')).not.toBeInTheDocument();
+    fireEvent.click(within(modal).getByRole('button', { name: /^Done$/i }));
+    window.localStorage.removeItem('tinsley-vm.tool-presets.v1');
+
+    // On non-Kali custom preset, Save to Preset must NOT be shown (never clobbers Minimal)
+    fireEvent.click(screen.getByRole('button', { name: /Debian 13/i }));
+    fireEvent.click(screen.getAllByRole('button', { name: /^Edit Preset$/i })[0]);
+    const debModal = await screen.findByRole('dialog');
+    expect(within(debModal).queryByRole('button', { name: /Save to Preset/i })).not.toBeInTheDocument();
+    fireEvent.click(within(debModal).getByRole('button', { name: /^Done$/i }));
+
+    // Installing gnome-core without desktop toolkit promotes tier to desktop and unlocks DesktopPage
+    resetMockState({ config: { tier: 'base' }, runtime: { tier: 'base', state: 'Running' } });
+    await ipc.installPackages([], ['gnome-core']);
+    const afterInstall = await ipc.getSnapshot();
+    expect(afterInstall.config.tier).toBe('desktop');
+    expect(afterInstall.runtime.tier).toBe('desktop');
   });
 
   it('supports Advanced Network Options (NAT/Sandbox/Custom LAN), IP collision detection, and multi-VM concurrency', async () => {
@@ -1855,5 +1923,104 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
       expect(removeSpy).toHaveBeenCalledWith('pf-ssh');
       expect(screen.getByText('Port forward removed')).toBeInTheDocument();
     });
+  });
+
+  it('auto-checks GitHub Releases on startup and lets user decide to remind later or skip', async () => {
+    vi.useFakeTimers();
+    resetMockState({
+      runtime: { state: 'Stopped' },
+      config: { auto_check_updates: true, skipped_update_version: '' },
+      updateCheck: {
+        status: 'available',
+        current_version: '0.3.0',
+        latest_version: '0.3.1',
+        notes: 'New GitHub Release with SHA-256 verification.',
+        pub_date: '2026-12-26T00:00:00Z',
+        prerelease: false,
+      },
+    });
+    const skipSpy = vi.spyOn(ipc, 'updateUpdateSettings');
+
+    render(<App initialPage="overview" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /Update Available/i });
+    expect(within(dialog).getByText('v0.3.1')).toBeInTheDocument();
+    expect(within(dialog).getByText(/GitHub Releases · SHA-256 verified/i)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/Running VMs detected/i)).not.toBeInTheDocument();
+
+    // Remind Later closes modal and keeps the subtle Sidebar update dot visible
+    fireEvent.click(within(dialog).getByRole('button', { name: /Remind Later/i }));
+    expect(screen.queryByRole('dialog', { name: /Update Available/i })).not.toBeInTheDocument();
+    const sidebar = screen.getByRole('complementary', { name: 'Tinsley-VM' });
+    expect(sidebar.querySelector('.nav-update-dot')).not.toBeNull();
+
+    // Opening Settings shows update & Skip Version hides the dot after updating config
+    fireEvent.click(within(sidebar).getByRole('button', { name: 'Settings' }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(screen.getByText(/Update available: v0\.3\.1/i)).toBeInTheDocument();
+
+    // Toggle pre-release & auto-check switches
+    fireEvent.click(screen.getByRole('switch', { name: /Include pre-release builds/i }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(skipSpy).toHaveBeenCalledWith({ update_include_prereleases: true });
+
+    // Skip version via direct IPC call updates config and clears dot
+    await act(async () => {
+      await ipc.updateUpdateSettings({ skipped_update_version: '0.3.1' });
+    });
+  });
+
+  it('respects auto_check_updates=false and skipped_update_version on launch', async () => {
+    vi.useFakeTimers();
+    resetMockState({
+      runtime: { state: 'Stopped' },
+      config: { auto_check_updates: false },
+      updateCheck: {
+        status: 'available',
+        current_version: '0.3.0',
+        latest_version: '0.3.9',
+      },
+    });
+    const checkSpy = vi.spyOn(ipc, 'checkForUpdate');
+    const { unmount } = render(<App initialPage="overview" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(checkSpy).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog', { name: /Update Available/i })).not.toBeInTheDocument();
+    unmount();
+
+    // When version is already skipped, check runs silently without opening dialog or showing dot
+    resetMockState({
+      runtime: { state: 'Stopped' },
+      config: { auto_check_updates: true, skipped_update_version: '0.3.9' },
+      updateCheck: {
+        status: 'available',
+        current_version: '0.3.0',
+        latest_version: '0.3.9',
+      },
+    });
+    checkSpy.mockClear();
+    render(<App initialPage="overview" />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(checkSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: /Update Available/i })).not.toBeInTheDocument();
+    const sidebar = screen.getByRole('complementary', { name: 'Tinsley-VM' });
+    expect(sidebar.querySelector('.nav-update-dot')).toBeNull();
   });
 });

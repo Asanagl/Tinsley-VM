@@ -31,8 +31,64 @@ async def _default_run_cmd(cmd: list[str]) -> tuple[int, str, str]:
 
 
 PACKAGE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}$")
-_MAX_CUSTOM_PACKAGES = 64
+_MAX_CUSTOM_PACKAGES = 128
 _WIRESHARK_PACKAGES = frozenset({"wireshark", "tshark", "wireshark-cli"})
+_CUSTOM_DE_PACKAGES = frozenset(
+    {
+        "gnome-core",
+        "gnome-shell",
+        "gnome-session",
+        "kali-desktop-gnome",
+        "kali-desktop-xfce",
+        "kali-desktop-kde",
+        "kde-plasma-desktop",
+        "plasma-desktop",
+        "mate-desktop-environment",
+        "mate-desktop-environment-core",
+        "mate-desktop",
+        "mate-session-manager",
+        "lxqt",
+        "lxqt-core",
+        "lxqt-session",
+        "xfce4",
+        "xfce4-session",
+    }
+)
+_DE_BRIDGE_APT = [
+    "dbus-x11",
+    "x11-xserver-utils",
+    "adwaita-icon-theme",
+    "hicolor-icon-theme",
+    "librsvg2-common",
+    "gtk2-engines-pixbuf",
+    "xdg-utils",
+    "xdg-user-dirs",
+    "fonts-dejavu-core",
+    "fonts-wqy-microhei",
+    "tigervnc-standalone-server",
+    "tigervnc-common",
+    "tigervnc-tools",
+    "novnc",
+    "websockify",
+    "xrdp",
+    "xorgxrdp",
+]
+_DE_BRIDGE_DNF = [
+    "dbus-x11",
+    "adwaita-icon-theme",
+    "hicolor-icon-theme",
+    "librsvg2",
+    "xdg-utils",
+    "xdg-user-dirs",
+    "dejavu-sans-fonts",
+    "tigervnc-server-minimal",
+    "xorg-x11-xauth",
+    "xrdp",
+    "xorgxrdp",
+    "novnc",
+    "python3-websockify",
+    "google-noto-sans-cjk-ttc-fonts",
+]
 
 
 def validate_package_name(raw: str) -> str:
@@ -139,7 +195,9 @@ async def search_packages(
             and run_cmd is _default_run_cmd
             and not _has_apt_package_lists()
         ):
-            await run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"])
+            async with _INSTALL_LOCK:
+                if not _has_apt_package_lists():
+                    await run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"])
         rc, out, _ = await run_cmd(["apt-cache", "search", "--", q])
         if rc == 0 and out:
             parsed = _parse_apt_search_output(out)
@@ -149,7 +207,9 @@ async def search_packages(
             and run_cmd is _default_run_cmd
             and not _has_apt_package_lists()
         ):
-            await run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"])
+            async with _INSTALL_LOCK:
+                if not _has_apt_package_lists():
+                    await run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"])
             rc2, out2, _ = await run_cmd(["apt-cache", "search", "--", q])
             if rc2 == 0 and out2:
                 parsed = _parse_apt_search_output(out2)
@@ -298,16 +358,23 @@ TOOLKIT_CATALOG: list[dict[str, Any]] = [
     },
     {
         "id": "desktop",
-        "name": "Lightweight Desktop (XFCE + Wireshark)",
+        "name": "Desktop Environment (XFCE + Themes + Wireshark)",
         "apt": [
             "xfce4-session",
             "xfwm4",
             "xfdesktop4",
             "xfce4-panel",
             "xfce4-settings",
+            "xfce4-whiskermenu-plugin",
+            "xfce4-notifyd",
             "thunar",
             "xfce4-terminal",
             "adwaita-icon-theme",
+            "hicolor-icon-theme",
+            "librsvg2-common",
+            "gtk2-engines-pixbuf",
+            "xdg-utils",
+            "xdg-user-dirs",
             "dbus-x11",
             "x11-xserver-utils",
             "tigervnc-standalone-server",
@@ -320,7 +387,25 @@ TOOLKIT_CATALOG: list[dict[str, Any]] = [
             "wireshark",
             "wireshark-common",
             "firefox-esr",
+            "fonts-dejavu-core",
             "fonts-wqy-microhei",
+        ],
+        "debian_extra_apt": [
+            "desktop-base",
+            "tango-icon-theme",
+            "elementary-xfce-icon-theme",
+            "greybird-gtk-theme",
+        ],
+        "ubuntu_extra_apt": [
+            "ubuntu-wallpapers",
+            "yaru-theme-icon",
+            "yaru-theme-gtk",
+            "tango-icon-theme",
+        ],
+        "kali_extra_apt": [
+            "kali-themes",
+            "kali-themes-common",
+            "papirus-icon-theme",
         ],
         "ubuntu_override_apt": {
             "firefox-esr": "firefox",
@@ -336,6 +421,13 @@ TOOLKIT_CATALOG: list[dict[str, Any]] = [
             "xfce4-settings",
             "xfce4-terminal",
             "Thunar",
+            "adwaita-icon-theme",
+            "hicolor-icon-theme",
+            "librsvg2",
+            "xfce4-artwork",
+            "desktop-backgrounds-compat",
+            "xdg-utils",
+            "xdg-user-dirs",
             "dbus-x11",
             "tigervnc-server-minimal",
             "xorg-x11-xauth",
@@ -345,7 +437,17 @@ TOOLKIT_CATALOG: list[dict[str, Any]] = [
             "python3-websockify",
             "wireshark",
             "firefox",
+            "dejavu-sans-fonts",
             "google-noto-sans-cjk-ttc-fonts",
+        ],
+        "fedora_override_dnf": {
+            "google-noto-sans-cjk-ttc-fonts": "google-noto-sans-cjk-vf-fonts",
+        },
+        "fedora_extra_dnf": [
+            "fedora-backgrounds",
+        ],
+        "centos_stream_extra_dnf": [
+            "xorg-x11-server-Xorg",
         ],
     },
 ]
@@ -366,8 +468,26 @@ def resolve_packages_for_distro(toolkit_id: str, distro_id: str) -> list[str]:
         )
         if isinstance(overrides, dict):
             pkgs = [overrides.get(p, p) for p in pkgs]
-        if distro_id == "kali":
-            pkgs.extend(spec.get("kali_extra_apt", []))
+        extras = spec.get(f"{distro_id.rstrip('0123456789')}_extra_apt") or spec.get(
+            f"{distro_id}_extra_apt"
+        )
+        if isinstance(extras, list):
+            for p in extras:
+                if p not in pkgs:
+                    pkgs.append(p)
+    else:
+        overrides = spec.get(f"{distro_id.rstrip('0123456789')}_override_dnf") or spec.get(
+            f"{distro_id}_override_dnf"
+        )
+        if isinstance(overrides, dict):
+            pkgs = [overrides.get(p, p) for p in pkgs]
+        extras = spec.get(f"{distro_id.rstrip('0123456789')}_extra_dnf") or spec.get(
+            f"{distro_id}_extra_dnf"
+        )
+        if isinstance(extras, list):
+            for p in extras:
+                if p not in pkgs:
+                    pkgs.append(p)
 
     return pkgs
 
@@ -490,8 +610,9 @@ async def _post_install_wireshark_setup(
 async def _post_install_desktop_setup(
     run_cmd: CommandRunner,
     cfg: RuntimeConfig | None = None,
+    distro_id: str = "debian13",
 ) -> None:
-    """Configure non-root dumpcap, disable xrdp boot autostart, and seed VNC/RDP passwords."""
+    """Configure non-root dumpcap, disable xrdp boot autostart, refresh icon caches, and seed defaults."""
     if os.name != "posix" and run_cmd is _default_run_cmd:
         return
 
@@ -499,8 +620,24 @@ async def _post_install_desktop_setup(
     await _post_install_wireshark_setup(run_cmd, username=user)
     await run_cmd(["systemctl", "disable", "xrdp"])
     await run_cmd(["systemctl", "disable", "xrdp-sesman"])
+    if os.name == "posix":
+        await run_cmd(
+            [
+                "sh",
+                "-c",
+                "for LQ in /usr/lib/*/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders; do "
+                '[ -x "$LQ" ] && "$LQ" --update-cache >/dev/null 2>&1 || true; done; '
+                "if command -v gtk-update-icon-cache >/dev/null 2>&1; then "
+                'for D in /usr/share/icons/*; do [ -f "$D/index.theme" ] && '
+                'gtk-update-icon-cache -f -t "$D" >/dev/null 2>&1 || true; done; fi',
+            ]
+        )
     if cfg is not None:
         await configure_desktop_credentials(cfg, run_cmd=run_cmd)
+        if os.name == "posix":
+            from .desktop import ensure_desktop_defaults
+
+            ensure_desktop_defaults(cfg.home_root, user, distro_id)
 
 
 async def install_toolkits(
@@ -550,6 +687,26 @@ async def _install_toolkits_locked(
     for pkg in custom_packages:
         if pkg not in requested_pkgs:
             requested_pkgs.append(pkg)
+
+    has_custom_de = any(p in _CUSTOM_DE_PACKAGES for p in custom_packages)
+    setup_desktop = "desktop" in toolkit_ids or has_custom_de
+    if has_custom_de and "desktop" not in toolkit_ids:
+        if pkg_mgr == "dnf":
+            bridge = list(_DE_BRIDGE_DNF)
+            if resolved_distro == "fedora42":
+                bridge = [
+                    "google-noto-sans-cjk-vf-fonts"
+                    if bp == "google-noto-sans-cjk-ttc-fonts"
+                    else bp
+                    for bp in bridge
+                ]
+            elif resolved_distro == "centos_stream9":
+                bridge.append("xorg-x11-server-Xorg")
+        else:
+            bridge = list(_DE_BRIDGE_APT)
+        for bp in bridge:
+            if bp not in requested_pkgs:
+                requested_pkgs.append(bp)
 
     needs_wireshark = (
         "desktop" in toolkit_ids
@@ -649,8 +806,8 @@ async def _install_toolkits_locked(
                 installed.extend(requested_pkgs)
 
     guest_user = (cfg.guest_username if cfg is not None else "ntsc") or "ntsc"
-    if "desktop" in toolkit_ids:
-        await _post_install_desktop_setup(run_cmd, cfg=cfg)
+    if setup_desktop:
+        await _post_install_desktop_setup(run_cmd, cfg=cfg, distro_id=resolved_distro)
     elif needs_wireshark:
         await _post_install_wireshark_setup(run_cmd, username=guest_user)
 

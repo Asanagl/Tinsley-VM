@@ -19,6 +19,7 @@ pub mod provisioner;
 pub mod qemu;
 pub mod qmp;
 pub mod secrets;
+pub mod updater;
 
 pub use agent_client::AgentClient;
 pub use arch::*;

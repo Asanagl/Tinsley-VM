@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import type { AppSnapshot, DesktopCredentials, DownloadProgress } from '../lib/types';
 import { formatBytes, ipc } from '../lib/ipc';
+import { DESKTOP_ENV_PACKAGE_SET } from '../lib/toolCatalog';
 import { useSafeTimeout } from '../hooks/useSafeTimeout';
 import { useToast } from '../hooks/useToast';
 import { NoVncCanvas, type NoVncCanvasHandle } from '../components/NoVncCanvas';
@@ -43,7 +44,10 @@ export const DesktopPage: React.FC<DesktopPageProps> = React.memo(({
   const activeInstance =
     config.instances?.find((i) => i.id === activeInstanceId) ?? config.instances?.[0];
   const hasDesktopToolkit =
-    config.tier === 'desktop' || Boolean(activeInstance?.toolkits?.includes('desktop'));
+    config.tier === 'desktop' ||
+    activeInstance?.tier === 'desktop' ||
+    Boolean(activeInstance?.toolkits?.includes('desktop')) ||
+    Boolean(activeInstance?.custom_packages?.some((p) => DESKTOP_ENV_PACKAGE_SET.has(p)));
 
   const running = runtime.state === 'Running';
   const vncActive = Boolean(health?.desktop_running && health.desktop_mode === 'vnc');

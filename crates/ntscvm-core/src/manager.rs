@@ -24,7 +24,7 @@ use crate::arch::{
     SLIRP_HOST_GATEWAY_IP, SLIRP_SUBNET_CIDR, ShellSetupResponse, ToolkitId, VmConfig, VmEventKind,
     VmInstance, VmLifecycle, VmNetworkConfig, VmState, async_trait, check_instance_ip_conflict,
     default_guest_username, default_instance_name, derive_guest_hostname,
-    derive_subnet_gateway_dns, effective_lan_mac, effective_primary_mac,
+    derive_subnet_gateway_dns, effective_lan_mac, effective_primary_mac, is_custom_desktop_package,
     normalize_and_validate_guest_username, normalize_and_validate_packages,
     suggest_available_guest_ip, validate_password_secret, validate_vm_network_config,
 };
@@ -342,6 +342,33 @@ struct GuestBootProbe {
     cmdline: String,
 }
 
+fn build_dkb_stage_command(
+    guest_username: &str,
+    vmlinuz_path: &str,
+    initrd_path: &str,
+) -> CoreResult<String> {
+    let user = normalize_and_validate_guest_username(guest_username)?;
+    if !vmlinuz_path.starts_with("/boot/")
+        || !initrd_path.starts_with("/boot/")
+        || vmlinuz_path.contains("..")
+        || initrd_path.contains("..")
+    {
+        return Err(CoreError::ConfigError(
+            "invalid boot artifact path outside /boot/".into(),
+        ));
+    }
+    Ok(format!(
+        "sudo rm -rf /home/{user}/.ntscvm-boot && sudo install -d -m0755 -o {user} -g {user} /home/{user}/.ntscvm-boot && sudo install -m0644 -o {user} -g {user} '{}' /home/{user}/.ntscvm-boot/vmlinuz && sudo install -m0644 -o {user} -g {user} '{}' /home/{user}/.ntscvm-boot/initrd.img",
+        vmlinuz_path.replace('\'', "'\\''"),
+        initrd_path.replace('\'', "'\\''"),
+    ))
+}
+
+fn build_dkb_cleanup_command(guest_username: &str) -> CoreResult<String> {
+    let user = normalize_and_validate_guest_username(guest_username)?;
+    Ok(format!("sudo rm -rf /home/{user}/.ntscvm-boot"))
+}
+
 async fn run_post_boot_maintenance(
     base_paths: AppPaths,
     paths: AppPaths,
@@ -353,6 +380,9 @@ async fn run_post_boot_maintenance(
     if !fast_boot {
         return;
     }
+    let Ok(guest_username) = normalize_and_validate_guest_username(&guest_username) else {
+        return;
+    };
 
     // 1. One-shot safe boot-trim migration for existing instances (idempotent marker).
     let check_cmd = format!("test -f {FASTBOOT_TRIM_MARKER} && echo ok || echo missing");
@@ -472,18 +502,14 @@ PY"#;
             );
         }
         KernelCacheAction::Extract => {
-            if !probe.vmlinuz_path.starts_with("/boot/")
-                || !probe.initrd_path.starts_with("/boot/")
-                || probe.vmlinuz_path.contains("..")
-                || probe.initrd_path.contains("..")
-            {
+            let Ok(stage_cmd) =
+                build_dkb_stage_command(&guest_username, &probe.vmlinuz_path, &probe.initrd_path)
+            else {
                 return;
-            }
-            let stage_cmd = format!(
-                "sudo rm -rf /home/ntsc/.ntscvm-boot && sudo install -d -m0755 -o ntsc -g ntsc /home/ntsc/.ntscvm-boot && sudo install -m0644 -o ntsc -g ntsc '{}' /home/ntsc/.ntscvm-boot/vmlinuz && sudo install -m0644 -o ntsc -g ntsc '{}' /home/ntsc/.ntscvm-boot/initrd.img",
-                probe.vmlinuz_path.replace('\'', "'\\''"),
-                probe.initrd_path.replace('\'', "'\\''"),
-            );
+            };
+            let Ok(cleanup_cmd) = build_dkb_cleanup_command(&guest_username) else {
+                return;
+            };
             let staged = agent
                 .exec(&ExecRequest {
                     command: stage_cmd,
@@ -529,7 +555,7 @@ PY"#;
 
             let _ = agent
                 .exec(&ExecRequest {
-                    command: "sudo rm -rf /home/ntsc/.ntscvm-boot".into(),
+                    command: cleanup_cmd,
                     cwd: None,
                     timeout_sec: Some(10),
                 })
@@ -842,6 +868,10 @@ impl VmManager {
     }
 
     /// Resolve effective `AppPaths` for an already-loaded `VmConfig`.
+    pub fn base_paths(&self) -> &AppPaths {
+        &self.base_paths
+    }
+
     pub fn effective_paths_for(&self, cfg: &VmConfig) -> AppPaths {
         resolve_paths_with_config(&self.base_paths, cfg)
     }
@@ -1174,7 +1204,11 @@ impl VmManager {
         })?;
 
         let valid_custom_packages = normalize_and_validate_packages(&req.custom_packages)?;
-        let tier = if req.toolkits.contains(&ToolkitId::Desktop) {
+        let tier = if req.toolkits.contains(&ToolkitId::Desktop)
+            || valid_custom_packages
+                .iter()
+                .any(|p| is_custom_desktop_package(p))
+        {
             ImageTier::Desktop
         } else {
             ImageTier::Base
@@ -3392,6 +3426,9 @@ impl VmManager {
     /// Hot-sync the embedded guest agent files into an already-provisioned VM when the host
     /// app carries a newer `EMBEDDED_AGENT_REV`. No-ops in ~15ms once synced.
     async fn sync_embedded_agent_if_outdated(&self, agent: &AgentClient, guest_username: &str) {
+        let Ok(guest_username) = normalize_and_validate_guest_username(guest_username) else {
+            return;
+        };
         let rev_check = agent
             .exec(&ExecRequest {
                 command: "cat /var/lib/ntscvm/agent-rev 2>/dev/null || true".into(),
@@ -4863,5 +4900,42 @@ mod tests {
             .expect("switch_instance must not block behind provisioning");
         let saved = switch_res.expect("switch_instance should succeed");
         assert_eq!(saved.active_instance_id, "vm2");
+    }
+
+    #[test]
+    fn dkb_stage_and_cleanup_commands_use_validated_guest_username() {
+        let stage = build_dkb_stage_command(
+            "tinsley-vm-debian-1",
+            "/boot/vmlinuz-6.12.0",
+            "/boot/initrd.img-6.12.0",
+        )
+        .unwrap();
+        assert!(stage.contains("/home/tinsley-vm-debian-1/.ntscvm-boot"));
+        assert!(stage.contains("-o tinsley-vm-debian-1 -g tinsley-vm-debian-1"));
+        assert!(!stage.contains("/home/ntsc/"));
+        assert!(!stage.contains("-o ntsc -g ntsc"));
+
+        let legacy_stage =
+            build_dkb_stage_command("ntsc", "/boot/vmlinuz-6.12.0", "/boot/initrd.img-6.12.0")
+                .unwrap();
+        assert!(legacy_stage.contains("/home/ntsc/.ntscvm-boot"));
+        assert!(legacy_stage.contains("-o ntsc -g ntsc"));
+
+        let cleanup = build_dkb_cleanup_command("tinsley-vm-debian-1").unwrap();
+        assert_eq!(
+            cleanup,
+            "sudo rm -rf /home/tinsley-vm-debian-1/.ntscvm-boot"
+        );
+
+        assert!(
+            build_dkb_stage_command("ntsc;id", "/boot/vmlinuz-6.12.0", "/boot/initrd.img-6.12.0")
+                .is_err()
+        );
+        assert!(build_dkb_cleanup_command("ntsc;id").is_err());
+        assert!(build_dkb_stage_command("ntsc", "/etc/passwd", "/boot/initrd.img-6.12.0").is_err());
+        assert!(
+            build_dkb_stage_command("ntsc", "/boot/../etc/shadow", "/boot/initrd.img-6.12.0")
+                .is_err()
+        );
     }
 }

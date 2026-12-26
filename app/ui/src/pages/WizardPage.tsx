@@ -10,13 +10,12 @@ import {
   EyeOff,
   FolderOpen,
   HardDrive,
-  Plus,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
   Terminal,
   Upload,
-  X,
   XCircle,
 } from 'lucide-react';
 import type {
@@ -33,14 +32,19 @@ import type {
 } from '../lib/types';
 import {
   formatBytes,
-  getToolkitPackagesForDistro,
   ipc,
-  parsePackageInput,
-  POPULAR_EXTRA_PACKAGES,
   suggestDefaultGuestUsername,
   suggestDefaultInstanceName,
   validateGuestUsername,
 } from '../lib/ipc';
+import {
+  DESKTOP_ENV_PACKAGE_SET,
+  getDefaultPresetsForDistro,
+  getEffectivePreset,
+  isPresetCustomized,
+  resetPresetOverride,
+  savePresetOverride,
+} from '../lib/toolCatalog';
 import { isValidPort } from '../lib/encoding';
 import { useSafeTimeout } from '../hooks/useSafeTimeout';
 import { useSyncedDraft } from '../hooks/useSyncedDraft';
@@ -48,6 +52,7 @@ import { useToast } from '../hooks/useToast';
 import type { DeployQueueController, DeployQueueItem } from '../hooks/useDeployQueue';
 import { DiagnosisCard } from '../components/DiagnosisCard';
 import { DeployQueuePanel } from '../components/DeployQueuePanel';
+import { PackagePickerModal } from '../components/PackagePickerModal';
 import { ProvisionLogPanel, type LogLineEntry } from '../components/ProvisionLogPanel';
 import type { PageId } from '../components/Sidebar';
 
@@ -82,7 +87,8 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   onComplete,
   onNavigate,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const isZh = i18n.language !== 'en-US';
   const toast = useToast();
 
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
@@ -97,14 +103,14 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   const [showRootPassword, setShowRootPassword] = useState(false);
   const [credentialError, setCredentialError] = useState<string | null>(null);
   const [distro, setDistro] = useState<DistroId>('debian13');
+  const [activePresetId, setActivePresetId] = useState<string>('custom');
+  const [presetRev, setPresetRev] = useState(0);
   const [selectedToolkits, setSelectedToolkits] = useState<ToolkitId[]>([
     'net_core',
     'packet_sec',
   ]);
-  const [advancedPkgsOpen, setAdvancedPkgsOpen] = useState(false);
+  const [pkgModalOpen, setPkgModalOpen] = useState(false);
   const [customPackages, setCustomPackages] = useState<string[]>([]);
-  const [customPkgInput, setCustomPkgInput] = useState('');
-  const [customPkgError, setCustomPkgError] = useState<string | null>(null);
   const [vcpus, setVcpus] = useState(2);
   const [memoryMb, setMemoryMb] = useState(1536);
 
@@ -177,7 +183,38 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
     void runDoctor();
   }, [runDoctor]);
 
-  const tier: ImageTier = selectedToolkits.includes('desktop') ? 'desktop' : 'base';
+  const tier: ImageTier =
+    selectedToolkits.includes('desktop') ||
+    customPackages.some((p) => DESKTOP_ENV_PACKAGE_SET.has(p))
+      ? 'desktop'
+      : 'base';
+
+  const distroPresets = React.useMemo(
+    () => {
+      void presetRev;
+      return getDefaultPresetsForDistro(distro).map(
+        (base) => getEffectivePreset(distro, base.id) ?? base
+      );
+    },
+    [distro, presetRev]
+  );
+  const activePreset =
+    activePresetId !== 'custom'
+      ? distroPresets.find((p) => p.id === activePresetId) ?? null
+      : null;
+  const activePresetCustomized = Boolean(
+    activePreset && isPresetCustomized(distro, activePreset.id)
+  );
+
+  const applyPreset = (nextDistro: DistroId, presetId: string) => {
+    const preset = getEffectivePreset(nextDistro, presetId);
+    if (!preset) return;
+    setActivePresetId(preset.id);
+    setSelectedToolkits([...preset.toolkits]);
+    setCustomPackages([...preset.packages]);
+    setVcpus((c) => Math.max(c, preset.vcpus));
+    setMemoryMb((m) => Math.max(m, preset.memoryMb));
+  };
 
   const handleToggleToolkit = (kit: ToolkitId) => {
     const exists = selectedToolkits.includes(kit);
@@ -192,34 +229,42 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
   const handleSelectDistro = (nextDistro: DistroId) => {
     setDistro(nextDistro);
     setMirrors([]);
-  };
-
-  const handleToggleSingleTool = (kit: ToolkitId, pkg: string) => {
-    if (selectedToolkits.includes(kit)) {
-      const siblings = getToolkitPackagesForDistro(distro, kit).filter((p) => p !== pkg);
-      setSelectedToolkits((prev) => prev.filter((k) => k !== kit));
-      setCustomPackages((prev) => Array.from(new Set([...prev, ...siblings])));
-      return;
+    if (nextDistro === 'kali') {
+      applyPreset('kali', 'kali_minimal');
+    } else {
+      setActivePresetId('custom');
     }
-    setCustomPackages((prev) =>
-      prev.includes(pkg) ? prev.filter((p) => p !== pkg) : [...prev, pkg]
-    );
   };
 
-  const handleAddCustomPackages = (raw: string = customPkgInput) => {
-    const { valid, invalid } = parsePackageInput(raw);
-    if (invalid.length > 0) {
-      setCustomPkgError(t('wizard.customPkgInvalid', { names: invalid.join(', ') }));
-      return;
+  const handleChangeCustomPackages = (next: string[]) => {
+    setCustomPackages(next);
+    if (next.some((p) => DESKTOP_ENV_PACKAGE_SET.has(p))) {
+      setVcpus((c) => Math.max(c, 4));
+      setMemoryMb((m) => Math.max(m, 3072));
     }
-    if (valid.length === 0) return;
-    setCustomPkgError(null);
-    setCustomPackages((prev) => Array.from(new Set([...prev, ...valid])).slice(0, 64));
-    if (raw === customPkgInput) setCustomPkgInput('');
   };
 
-  const handleRemoveCustomPackage = (pkg: string) => {
-    setCustomPackages((prev) => prev.filter((p) => p !== pkg));
+  const handleSaveActivePreset = (toolkits: ToolkitId[], packages: string[]) => {
+    if (!activePreset) return;
+    savePresetOverride(distro, activePreset.id, { toolkits, packages });
+    setPresetRev((r) => r + 1);
+    const label = isZh ? activePreset.nameZh : activePreset.nameEn;
+    toast.success(t('preset.savedToast', { name: label }));
+  };
+
+  const handleResetActivePreset = () => {
+    if (!activePreset) return;
+    resetPresetOverride(distro, activePreset.id);
+    setPresetRev((r) => r + 1);
+    const fresh = getEffectivePreset(distro, activePreset.id);
+    if (fresh) {
+      setSelectedToolkits([...fresh.toolkits]);
+      setCustomPackages([...fresh.packages]);
+      setVcpus(fresh.vcpus);
+      setMemoryMb(fresh.memoryMb);
+    }
+    const label = isZh ? activePreset.nameZh : activePreset.nameEn;
+    toast.info(t('preset.resetToast', { name: label }));
   };
 
   const resolveDownloadProxy = ():
@@ -733,9 +778,8 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
               <div className="field-label" style={{ margin: 0 }}>{t('wizard.toolkitSelect')}</div>
               <button
                 type="button"
-                className={`btn btn-sm ${advancedPkgsOpen ? 'btn-primary' : ''}`}
-                aria-expanded={advancedPkgsOpen}
-                onClick={() => setAdvancedPkgsOpen((v) => !v)}
+                className={`btn btn-sm ${customPackages.length > 0 ? 'btn-primary' : ''}`}
+                onClick={() => setPkgModalOpen(true)}
               >
                 <SlidersHorizontal size={13} />
                 <span>
@@ -745,6 +789,61 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
                 </span>
               </button>
             </div>
+
+            <div className="preset-bar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', flex: 1, minWidth: 220 }}>
+                <label className="download-net-label" htmlFor="wiz-preset-select">
+                  {t('preset.label')}
+                </label>
+                <select
+                  id="wiz-preset-select"
+                  className="field-input preset-select"
+                  value={activePresetId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    if (id === 'custom') {
+                      setActivePresetId('custom');
+                    } else {
+                      applyPreset(distro, id);
+                    }
+                  }}
+                >
+                  <option value="custom">{t('preset.custom')}</option>
+                  {distroPresets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {isZh ? p.nameZh : p.nameEn}
+                      {isPresetCustomized(distro, p.id) ? ` (${t('preset.customizedBadge')})` : ''}
+                    </option>
+                  ))}
+                </select>
+                {activePreset && (
+                  <span className="preset-desc">
+                    {isZh ? activePreset.descZh : activePreset.descEn}
+                  </span>
+                )}
+              </div>
+              <div className="btn-group">
+                {activePreset && activePresetCustomized && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={handleResetActivePreset}
+                  >
+                    <RotateCcw size={12} />
+                    <span>{t('preset.resetBtn')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setPkgModalOpen(true)}
+                >
+                  <SlidersHorizontal size={12} />
+                  <span>{t('preset.editBtn')}</span>
+                </button>
+              </div>
+            </div>
+
             <div className="toolkit-grid">
               {TOOLKITS.map((kit) => {
                 const checked = selectedToolkits.includes(kit);
@@ -766,125 +865,48 @@ export const WizardPage: React.FC<WizardPageProps> = React.memo(({
               })}
             </div>
 
-            {advancedPkgsOpen && (
-              <div className="advanced-pkg-panel">
-                <div className="field-label" style={{ marginBottom: 6 }}>
-                  {t('wizard.advancedSingleTitle')}
+            {customPackages.length > 0 && (
+              <div className="queued-pkg-strip">
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', minWidth: 0 }}>
+                  {t('wizard.customPkgQueued', { count: customPackages.length })}
+                  {' · '}
+                  <span className="font-mono-code" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    {customPackages.slice(0, 6).join(', ')}
+                    {customPackages.length > 6 ? ` +${customPackages.length - 6}` : ''}
+                  </span>
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 10 }}>
-                  {t('wizard.advancedSingleHint')}
-                </div>
-                <div className="section-gap" style={{ gap: 10 }}>
-                  {TOOLKITS.filter((k) => k !== 'desktop').map((kit) => {
-                    const kitChecked = selectedToolkits.includes(kit);
-                    return (
-                      <div key={kit}>
-                        <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 5 }}>
-                          {t(`toolkit.${kit}`)}
-                        </div>
-                        <div className="pkg-chip-grid">
-                          {getToolkitPackagesForDistro(distro, kit).map((pkg) => {
-                            const active = kitChecked || customPackages.includes(pkg);
-                            return (
-                              <button
-                                key={`${kit}-${pkg}`}
-                                type="button"
-                                className={`pkg-chip font-mono-code${active ? ' selected' : ''}`}
-                                aria-pressed={active}
-                                onClick={() => handleToggleSingleTool(kit, pkg)}
-                              >
-                                {pkg}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
-                  <label className="field-label" htmlFor="wiz-custom-pkgs">
-                    {t('wizard.customPkgLabel', {
-                      mgr: distro === 'centos_stream9' || distro === 'fedora42' ? 'dnf' : 'apt',
-                    })}
-                  </label>
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <input
-                      id="wiz-custom-pkgs"
-                      type="text"
-                      className="field-input font-mono-code"
-                      style={{ flex: 1, minWidth: 0 }}
-                      value={customPkgInput}
-                      onChange={(e) => {
-                        setCustomPkgInput(e.target.value);
-                        setCustomPkgError(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleAddCustomPackages();
-                        }
-                      }}
-                      placeholder={t('wizard.customPkgPlaceholder')}
-                    />
-                    <button
-                      type="button"
-                      className="btn btn-sm"
-                      onClick={() => handleAddCustomPackages()}
-                    >
-                      <Plus size={13} />
-                      <span>{t('wizard.customPkgAdd')}</span>
-                    </button>
-                  </div>
-                  {customPkgError && (
-                    <div className="field-error" role="alert" style={{ marginTop: 6 }}>
-                      {customPkgError}
-                    </div>
-                  )}
-                  <div className="pkg-chip-grid" style={{ marginTop: 8 }}>
-                    {POPULAR_EXTRA_PACKAGES.map((pkg) => {
-                      const added = customPackages.includes(pkg);
-                      return (
-                        <button
-                          key={`pop-${pkg}`}
-                          type="button"
-                          className={`pkg-chip font-mono-code${added ? ' selected' : ''}`}
-                          onClick={() =>
-                            added
-                              ? handleRemoveCustomPackage(pkg)
-                              : handleAddCustomPackages(pkg)
-                          }
-                        >
-                          + {pkg}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  {customPackages.length > 0 && (
-                    <div style={{ marginTop: 10 }}>
-                      <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginBottom: 6 }}>
-                        {t('wizard.customPkgQueued', { count: customPackages.length })}
-                      </div>
-                      <div className="pkg-chip-grid">
-                        {customPackages.map((pkg) => (
-                          <button
-                            key={`q-${pkg}`}
-                            type="button"
-                            className="pkg-chip font-mono-code selected"
-                            aria-label={`${t('ports.deleteBtn')} ${pkg}`}
-                            onClick={() => handleRemoveCustomPackage(pkg)}
-                          >
-                            <span>{pkg}</span>
-                            <X size={11} />
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                <div className="btn-group">
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => setCustomPackages([])}
+                  >
+                    {t('pkgPicker.clearBtn')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setPkgModalOpen(true)}
+                  >
+                    {t('preset.editBtn')}
+                  </button>
                 </div>
               </div>
             )}
+
+            <PackagePickerModal
+              open={pkgModalOpen}
+              distro={distro}
+              selectedPackages={customPackages}
+              onChangePackages={handleChangeCustomPackages}
+              selectedToolkits={selectedToolkits}
+              onChangeToolkits={setSelectedToolkits}
+              presetLabel={activePreset ? (isZh ? activePreset.nameZh : activePreset.nameEn) : undefined}
+              presetCustomized={activePresetCustomized}
+              onSavePreset={activePreset ? handleSaveActivePreset : undefined}
+              onResetPreset={activePresetCustomized ? handleResetActivePreset : undefined}
+              onClose={() => setPkgModalOpen(false)}
+            />
           </div>
 
           <div className="two-col">

@@ -63,6 +63,7 @@ interface SidebarProps {
   activeInstanceId: string;
   accel?: AccelMode;
   deployActiveCount?: number;
+  hasUpdateAvailable?: boolean;
   onSwitchInstance: (id: string) => void;
   onNewInstance: () => void;
   collapsed: boolean;
@@ -85,6 +86,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
     activeInstanceId,
     accel,
     deployActiveCount = 0,
+    hasUpdateAvailable = false,
     onSwitchInstance,
     onNewInstance,
     collapsed,
@@ -274,6 +276,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(
                       <span className="nav-count-badge mono">{deployActiveCount}</span>
                     )}
                   </span>
+                  {item.id === 'settings' && hasUpdateAvailable && (
+                    <span className="nav-update-dot" aria-hidden="true" />
+                  )}
                 </button>
               );
             })}

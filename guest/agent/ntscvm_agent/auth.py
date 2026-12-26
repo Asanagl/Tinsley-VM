@@ -34,7 +34,9 @@ def create_auth_middleware(expected_token: str) -> web.Middleware:
                 status=401,
             )
 
-        if not hmac.compare_digest(provided, expected_token):
+        if not hmac.compare_digest(
+            provided.encode("utf-8"), expected_token.encode("utf-8")
+        ):
             return web.json_response(
                 {"error": "unauthorized", "message": "Invalid or missing Bearer token"},
                 status=401,

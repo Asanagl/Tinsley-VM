@@ -458,7 +458,35 @@ pub fn validate_package_name(raw: &str) -> CoreResult<String> {
     Ok(pkg.to_string())
 }
 
-/// Validate and deduplicate a list of custom package names (max 64).
+/// Desktop environment packages that trigger automatic VNC/noVNC/xrdp/icon bridge setup
+/// and `ImageTier::Desktop` promotion across core, CLI, Tauri, Guest Agent, and UI.
+pub const CUSTOM_DE_PACKAGES: &[&str] = &[
+    "gnome-core",
+    "gnome-shell",
+    "gnome-session",
+    "kali-desktop-gnome",
+    "kali-desktop-xfce",
+    "kali-desktop-kde",
+    "kde-plasma-desktop",
+    "plasma-desktop",
+    "mate-desktop-environment",
+    "mate-desktop-environment-core",
+    "mate-desktop",
+    "mate-session-manager",
+    "lxqt",
+    "lxqt-core",
+    "lxqt-session",
+    "xfce4",
+    "xfce4-session",
+];
+
+/// Return `true` if `pkg` is a desktop environment package.
+pub fn is_custom_desktop_package(pkg: &str) -> bool {
+    let trimmed = pkg.trim();
+    CUSTOM_DE_PACKAGES.contains(&trimmed)
+}
+
+/// Validate and deduplicate a list of custom package names (max 128).
 pub fn normalize_and_validate_packages(pkgs: &[String]) -> CoreResult<Vec<String>> {
     let mut out = Vec::new();
     for raw in pkgs {
@@ -471,9 +499,9 @@ pub fn normalize_and_validate_packages(pkgs: &[String]) -> CoreResult<Vec<String
             out.push(valid);
         }
     }
-    if out.len() > 64 {
+    if out.len() > 128 {
         return Err(CoreError::ConfigError(
-            "at most 64 custom packages may be specified per request".into(),
+            "at most 128 custom packages may be specified per request".into(),
         ));
     }
     Ok(out)
@@ -1166,6 +1194,16 @@ pub struct VmConfig {
     pub close_to_tray: bool,
     #[serde(default = "default_true", alias = "idleReclaim")]
     pub idle_reclaim: bool,
+    #[serde(default = "default_true", alias = "autoCheckUpdates")]
+    pub auto_check_updates: bool,
+    #[serde(default, alias = "updateIncludePrereleases")]
+    pub update_include_prereleases: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        alias = "skippedUpdateVersion"
+    )]
+    pub skipped_update_version: String,
 }
 
 impl Default for VmConfig {
@@ -1198,6 +1236,9 @@ impl VmConfig {
             fast_boot: true,
             close_to_tray: true,
             idle_reclaim: true,
+            auto_check_updates: true,
+            update_include_prereleases: false,
+            skipped_update_version: String::new(),
         }
     }
 
