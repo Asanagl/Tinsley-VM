@@ -2,7 +2,7 @@
 
 Windows x64 本地多发行版 Linux 网络与安全实验虚拟机（Tauri v2 · Rust · QEMU 11.1/WHPX · `libslirp` · Python Guest Agent）。
 
-> **Pre-release**：当前发布为 **`v0.3.0-beta.1`**，未经完整最终审计，仅供预览与测试；正式版 `v0.3.0` 将在完整审计通过后放出。原仓库名 `NtscVM-Cage` 已正式更名为 `Tinsley-VM`。
+> **Pre-release**：当前发布为 **`v0.3.0-beta.1`**，未经完整最终审计，仅供预览与测试；正式版 `v0.3.0` 将在完整审计通过后放出。
 
 ---
 
@@ -43,8 +43,8 @@ Windows x64 本地多发行版 Linux 网络与安全实验虚拟机（Tauri v2 �
 flowchart LR
     subgraph Host["Windows Host (x64)"]
         UI["Tauri v2 + React 19 (WebView2)"]
-        CLI["ntscvm.exe"]
-        Core["ntscvm-core (VmManager / QMP / lan_hub)"]
+        CLI["tinsley.exe"]
+        Core["tinsley-core (VmManager / QMP / lan_hub)"]
         Job["Win32 JobObject"]
         QEMU["QEMU 11.1 (WHPX / TCG + libslirp)"]
         UI --> Core
@@ -53,8 +53,8 @@ flowchart LR
     end
 
     subgraph Guest["Linux Guest"]
-        FwCfg["qemu_fw_cfg (opt/ntscvm/runtime)"]
-        Agent["ntscvm-agent (:7700 + virtio-serial)"]
+        FwCfg["qemu_fw_cfg (opt/tinsley/runtime)"]
+        Agent["tinsley-agent (:7700 + virtio-serial)"]
         SSHD["OpenSSH (:22)"]
         GUI["Xvnc+noVNC / xrdp"]
         FwCfg --> Agent
@@ -63,15 +63,15 @@ flowchart LR
     end
 
     QEMU <-->|"QMP / SLIRP hostfwd"| Core
-    QEMU <-->|"org.ntscvm.agent (NDJSON v1)"| Core
+    QEMU <-->|"org.tinsley.agent (NDJSON v1)"| Core
     QEMU <-->|"127.0.0.1 UDP L2 switch"| Core
 ```
 
-- **并发与锁分层（`crates/ntscvm-core/src/manager.rs`）**：`sessions: HashMap<String, LiveSession>` 支持多 VM 并行运行。使用 `storage_lock: RwLock<()>`（仅迁移与出厂重置加写锁）、`provision_lock`、`instance_locks`（按实例隔离启停/删除/重置）、`config_write_lock`（串行化 `mutate_config` 并同步刷新指纹缓存），以及引用计数 `transient_lock`（`TransientLockGuard`），确保装机/下载不阻塞其他实例的 `stop` / `switch`。进程退出由 Win32 `JobObject`（`KILL_ON_JOB_CLOSE`）回收 QEMU。
+- **并发与锁分层（`crates/tinsley-core/src/manager.rs`）**：`sessions: HashMap<String, LiveSession>` 支持多 VM 并行运行。使用 `storage_lock: RwLock<()>`（仅迁移与出厂重置加写锁）、`provision_lock`、`instance_locks`（按实例隔离启停/删除/重置）、`config_write_lock`（串行化 `mutate_config` 并同步刷新指纹缓存），以及引用计数 `transient_lock`（`TransientLockGuard`），确保装机/下载不阻塞其他实例的 `stop` / `switch`。进程退出由 Win32 `JobObject`（`KILL_ON_JOB_CLOSE`）回收 QEMU。
 - **启动、存储与热更新**：双盘隔离（`system.qcow2` 相对路径 backing overlay + `home.qcow2`）；运行时通过 `-fw_cfg` 注入会话配置（令牌、网络拓扑、凭据、公钥），无需重复构建 ISO；Direct Kernel Boot 缓存 `boot/{vmlinuz,initrd.img,boot.json}`（`sha256` 校验 + cmdline 去重），异常时单次自动回退 Firmware；启用 `virtio-balloon-pci`（`free-page-reporting=on` + `deflate-on-oom=on`）与 60s 空闲内存回收；启动后通过 `argv` + 原子 `fsync` + `os.replace` 按 `EMBEDDED_AGENT_REV` 热同步 Guest Agent。
 - **网络与端口转发（`qmp.rs`, `lan_hub.rs`）**：SLIRP 默认绑定 `127.0.0.1`（`0.0.0.0` 强制二次确认），`parse_hostfwd_remove_output` 兼容 QEMU 11.1 HMP 成功/幂等返回；`sandbox` 强制 `restrict=on` 并禁用代理与自动测速；`custom_lan` 由进程内 `LanHub`（仅监听 `127.0.0.1` UDP、校验注册源端口、忽略 `WSAECONNRESET`）做按 segment 隔离的二层转发。
-- **推送遥测与安全边界**：`virtio-serial`（`org.ntscvm.agent`）推送 NDJSON v1 帧，经 `hmac.compare_digest` 鉴权后按 `250ms` 节流发出 `ntscvm://snapshot`（严格单调 `seq` 合并 + `15s` 轮询兜底）。私密文件（`secrets.json`、`fw_cfg.json`、SSH 私钥）施加 Windows `icacls` NTFS ACL；日志、串口与诊断包统一剥离 ANSI 并脱敏凭据；软件包名双向正则校验（`^[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}$`），无 shell 调用；`Xterm` 仅放行 `http:` / `https:` 链接。
-- **兼容性边界**：保留 `%USERPROFILE%\.ntscvm-cage\`、`ntscvm.exe`、`ntscvm-agent`、`ntscvm-core`、`org.ntscvm.cage`、`ntscvm://` 与旧版 `ntsc` 实例兼容。NSIS 钩子 [app/src-tauri/nsis/hooks.nsh](app/src-tauri/nsis/hooks.nsh) 静默清理旧 `NtscVM-Cage` 安装项且不动用户数据目录。
+- **推送遥测与安全边界**：`virtio-serial`（`org.tinsley.agent`）推送 NDJSON v1 帧，经 `hmac.compare_digest` 鉴权后按 `250ms` 节流发出 `tinsley://snapshot`（严格单调 `seq` 合并 + `15s` 轮询兜底）。私密文件（`secrets.json`、`fw_cfg.json`、SSH 私钥）施加 Windows `icacls` NTFS ACL；日志、串口与诊断包统一剥离 ANSI 并脱敏凭据；软件包名双向正则校验（`^[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}$`），无 shell 调用；`Xterm` 仅放行 `http:` / `https:` 链接。
+- **统一命名规范**：全仓已彻底移除 `0.3.0` 之前历史命名残留，统一采用 `%USERPROFILE%\.tinsley-vm\`、`tinsley-vm.exe`、`tinsley.exe`、`tinsley-agent`、`tinsley-core`、`org.tinsley.vm` 与 `tinsley://`。NSIS 钩子 [app/src-tauri/nsis/hooks.nsh](app/src-tauri/nsis/hooks.nsh) 仅负责安装前依赖检测与强校验。
 
 > 完整设计见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 与 [docs/architecture-contracts.md](docs/architecture-contracts.md)。
 
@@ -83,31 +83,31 @@ flowchart LR
 
 | 形态 | 文件名 | 说明 |
 | :--- | :--- | :--- |
-| NSIS（推荐） | `Tinsley-VM_<ver>_x64-setup.exe` | 按当前用户安装；数据默认位于 `%USERPROFILE%\.ntscvm-cage\` |
+| NSIS（推荐） | `Tinsley-VM_<ver>_x64-setup.exe` | 按当前用户安装；数据默认位于 `%USERPROFILE%\.tinsley-vm\` |
 | Portable | `Tinsley-VM_v<ver>_x64-portable.zip` | 解压即用；运行 `Launch-Portable-LocalData.cmd` 可隔离至 `./data/` |
-| MSIX | `Tinsley-VM_<ver>_x64.msix` | 附带 `ntscvm.exe` 执行别名（见 [packaging/msix/README-MSIX-PUBLISH.md](packaging/msix/README-MSIX-PUBLISH.md)） |
+| MSIX | `Tinsley-VM_<ver>_x64.msix` | 附带 `tinsley.exe` 执行别名（见 [packaging/msix/README-MSIX-PUBLISH.md](packaging/msix/README-MSIX-PUBLISH.md)） |
 
 ---
 
-## CLI 速查（`ntscvm.exe`）
+## CLI 速查（`tinsley.exe`）
 
 ```powershell
-ntscvm doctor --json
-ntscvm instance ls
-ntscvm instance create --distro kali --name kali-lab --toolkits net_core,packet_sec --packages tree,jq
-ntscvm instance use kali-lab
-ntscvm vm start --instance kali-lab
-ntscvm vm stop --instance kali-lab    # 或 --all
-ntscvm net show
-ntscvm net set --mode sandbox --ip 10.0.2.25
-ntscvm shell setup-zsh
-ntscvm pkg search htop --limit 5
-ntscvm pkg install --pkg tree
-ntscvm port add --name ssh-live --host 10022 --guest 22
-ntscvm port toggle <id> --enabled false
-ntscvm port rm <id>
-ntscvm diagnose --json
-ntscvm diag -o tinsley-diag.zip
+tinsley doctor --json
+tinsley instance ls
+tinsley instance create --distro kali --name kali-lab --toolkits net_core,packet_sec --packages tree,jq
+tinsley instance use kali-lab
+tinsley vm start --instance kali-lab
+tinsley vm stop --instance kali-lab    # 或 --all
+tinsley net show
+tinsley net set --mode sandbox --ip 10.0.2.25
+tinsley shell setup-zsh
+tinsley pkg search htop --limit 5
+tinsley pkg install --pkg tree
+tinsley port add --name ssh-live --host 10022 --guest 22
+tinsley port toggle <id> --enabled false
+tinsley port rm <id>
+tinsley diagnose --json
+tinsley diag -o tinsley-diag.zip
 ```
 
 ---
@@ -121,7 +121,7 @@ cargo xtask fetch-runtime
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo build --release -p ntscvm-cli
+cargo build --release -p tinsley-cli
 
 python -m pip install -e "./guest/agent[dev]"
 pytest -v guest/agent/tests

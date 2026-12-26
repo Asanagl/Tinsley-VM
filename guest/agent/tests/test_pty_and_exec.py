@@ -10,8 +10,8 @@ from pathlib import Path
 from aiohttp import WSMsgType
 from aiohttp.test_utils import TestClient, TestServer
 
-from ntscvm_agent.app import create_app
-from ntscvm_agent.config import RuntimeConfig
+from tinsley_agent.app import create_app
+from tinsley_agent.config import RuntimeConfig
 
 
 async def test_exec_success_and_validation(tmp_path: Path) -> None:
@@ -23,12 +23,12 @@ async def test_exec_success_and_validation(tmp_path: Path) -> None:
         bad = await client.post("/v1/exec", headers=headers, json={})
         assert bad.status == 400
 
-        cmd = f'"{sys.executable}" -c "print(\'hello_ntscvm\')"'
+        cmd = f'"{sys.executable}" -c "print(\'hello_tinsley\')"'
         resp = await client.post("/v1/exec", headers=headers, json={"command": cmd})
         assert resp.status == 200
         data = await resp.json()
         assert data["exit_code"] == 0
-        assert "hello_ntscvm" in data["stdout"]
+        assert "hello_tinsley" in data["stdout"]
         assert data["timed_out"] is False
 
 
@@ -87,7 +87,7 @@ async def test_pty_websocket_query_token_auth(tmp_path: Path) -> None:
 
 
 async def test_pty_invalid_dimensions_return_400(tmp_path: Path) -> None:
-    from ntscvm_agent.pty_shim import clamp_dimensions
+    from tinsley_agent.pty_shim import clamp_dimensions
 
     assert clamp_dimensions(0, 9999) == (1, 500)
     cfg = RuntimeConfig(agent_token="tok", home_root=tmp_path)
@@ -107,7 +107,7 @@ async def test_pty_invalid_dimensions_return_400(tmp_path: Path) -> None:
 
 
 async def test_zsh_shell_preference_profile_and_setup_endpoint(tmp_path: Path, monkeypatch) -> None:
-    from ntscvm_agent import bootstrap, pty_shim
+    from tinsley_agent import bootstrap, pty_shim
 
     # Preferred shell picks zsh over bash, honors requested bash, skips nologin
     monkeypatch.setattr(

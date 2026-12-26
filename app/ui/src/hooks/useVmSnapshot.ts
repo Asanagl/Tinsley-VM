@@ -16,7 +16,7 @@ export interface VmSnapshotState {
 
 /**
  * Sequential adaptive snapshot polling with Tauri push-channel reconciliation:
- * - inside Tauri, listens to `ntscvm://snapshot` and reconciles strictly by higher `seq`;
+ * - inside Tauri, listens to `tinsley://snapshot` and reconciles strictly by higher `seq`;
  * - when `push_active` is true, polling fallback interval floor is 15000ms;
  * - the next poll is scheduled only after the previous one settles (no overlapping requests);
  * - polling pauses while `document.hidden` and refreshes immediately when the page is visible again;
@@ -87,7 +87,7 @@ export function useVmSnapshot(intervalMsOrFn: PollInterval = 3000): VmSnapshotSt
 
     void import('@tauri-apps/api/event')
       .then(({ listen }) =>
-        listen<AppSnapshot>('ntscvm://snapshot', (evt) => {
+        listen<AppSnapshot>('tinsley://snapshot', (evt) => {
           if (!disposed && evt.payload) {
             applySnapshot(evt.payload);
           }

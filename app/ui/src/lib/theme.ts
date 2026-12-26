@@ -1,6 +1,6 @@
 import type { ThemeMode } from './types';
 
-export const THEME_STORAGE_KEY = 'ntscvm-theme';
+export const THEME_STORAGE_KEY = 'tinsley-theme';
 
 export function readStoredTheme(): ThemeMode {
   if (typeof window === 'undefined') return 'light';

@@ -1,7 +1,6 @@
 ; Tinsley-VM NSIS installer hooks
 ; 1) Native interactive Prerequisite Check wizard page (x64, OS build, disk space, WebView2, WHPX, optional tools)
 ; 2) Hard pre-install guard (also enforced in /S silent and /P passive installs)
-; 3) In-place upgrade migration from legacy NtscVM-Cage (never touches %USERPROFILE%\.ntscvm-cage)
 
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
@@ -197,7 +196,7 @@ Function TinsleyRunPrereqChecks
   ${EndIf}
 
   ; -------------------------------------------------------------------------
-  ; 6. Optional Host Tools (ssh.exe & wt.exe) & Legacy NtscVM-Cage Check
+  ; 6. Optional Host Tools (ssh.exe & wt.exe)
   ; -------------------------------------------------------------------------
   ${DisableX64FSRedirection}
   ${If} ${FileExists} "$SYSDIR\OpenSSH\ssh.exe"
@@ -226,17 +225,6 @@ Function TinsleyRunPrereqChecks
       StrCpy $TinsleyPrereqReport "$TinsleyPrereqReport[INFO] Windows Terminal (可选): 未安装（内置 Web 终端不受影响）$TinsleyPrereqCRLF"
     ${Else}
       StrCpy $TinsleyPrereqReport "$TinsleyPrereqReport[INFO] Windows Terminal (Optional): Not found (built-in Web Terminal works)$TinsleyPrereqCRLF"
-    ${EndIf}
-  ${EndIf}
-
-  ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NtscVM-Cage" "UninstallString"
-  ${If} $R0 != ""
-  ${OrIf} ${FileExists} "$LOCALAPPDATA\NtscVM-Cage\uninstall.exe"
-  ${OrIf} ${FileExists} "$LOCALAPPDATA\Programs\NtscVM-Cage\uninstall.exe"
-    ${If} $TinsleyIsZh == 1
-      StrCpy $TinsleyPrereqReport "$TinsleyPrereqReport[INFO] 迁移检测: 发现旧版 NtscVM-Cage，将自动清理安装项并保留 .ntscvm-cage 虚拟机数据$TinsleyPrereqCRLF"
-    ${Else}
-      StrCpy $TinsleyPrereqReport "$TinsleyPrereqReport[INFO] Migration: Legacy NtscVM-Cage detected (will clean up while keeping .ntscvm-cage VM data)$TinsleyPrereqCRLF"
     ${EndIf}
   ${EndIf}
 
@@ -345,48 +333,4 @@ FunctionEnd
     SetErrorLevel 1
     Abort
   ${EndIf}
-
-  ; 1. Detect legacy NtscVM-Cage uninstall entry (HKCU currentUser mode)
-  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NtscVM-Cage" "UninstallString"
-  ${If} $0 != ""
-    ; Strip optional surrounding quotes around UninstallString
-    StrCpy $1 $0 1
-    ${If} $1 == '"'
-      StrCpy $0 $0 "" 1
-      StrCpy $0 $0 -1
-    ${EndIf}
-    ${If} ${FileExists} "$0"
-      ${GetParent} "$0" $2
-      ExecWait '"$0" /S _?=$2'
-      Delete "$0"
-      RMDir "$2"
-    ${EndIf}
-  ${EndIf}
-
-  ; 2. Fallback: check default legacy install folders directly
-  ${If} ${FileExists} "$LOCALAPPDATA\NtscVM-Cage\uninstall.exe"
-    ExecWait '"$LOCALAPPDATA\NtscVM-Cage\uninstall.exe" /S _?=$LOCALAPPDATA\NtscVM-Cage'
-  ${EndIf}
-  ${If} ${FileExists} "$LOCALAPPDATA\Programs\NtscVM-Cage\uninstall.exe"
-    ExecWait '"$LOCALAPPDATA\Programs\NtscVM-Cage\uninstall.exe" /S _?=$LOCALAPPDATA\Programs\NtscVM-Cage'
-  ${EndIf}
-
-  ; 3. Remove legacy exe/shortcuts/registry keys and empty install folders (do NOT touch .ntscvm-cage)
-  Delete "$LOCALAPPDATA\NtscVM-Cage\uninstall.exe"
-  Delete "$LOCALAPPDATA\NtscVM-Cage\ntscvm-cage-tauri.exe"
-  Delete "$LOCALAPPDATA\NtscVM-Cage\ntscvm.exe"
-  Delete "$LOCALAPPDATA\NtscVM-Cage\NtscVM-Cage.exe"
-  RMDir "$LOCALAPPDATA\NtscVM-Cage"
-  Delete "$LOCALAPPDATA\Programs\NtscVM-Cage\uninstall.exe"
-  Delete "$LOCALAPPDATA\Programs\NtscVM-Cage\ntscvm-cage-tauri.exe"
-  Delete "$LOCALAPPDATA\Programs\NtscVM-Cage\ntscvm.exe"
-  Delete "$LOCALAPPDATA\Programs\NtscVM-Cage\NtscVM-Cage.exe"
-  RMDir "$LOCALAPPDATA\Programs\NtscVM-Cage"
-  Delete "$SMPROGRAMS\NtscVM-Cage.lnk"
-  Delete "$SMPROGRAMS\NtscVM-Cage\NtscVM-Cage.lnk"
-  RMDir "$SMPROGRAMS\NtscVM-Cage"
-  Delete "$DESKTOP\NtscVM-Cage.lnk"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NtscVM-Cage"
-  DeleteRegKey HKCU "Software\ntscvm\NtscVM-Cage"
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "NtscVM-Cage"
 !macroend

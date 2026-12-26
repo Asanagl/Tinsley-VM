@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-import ntscvm_agent.app as app_mod
-from ntscvm_agent.config import RuntimeConfig, sanitize_guest_username
-from ntscvm_agent.files import PathTraversalError, resolve_safe_path
+import tinsley_agent.app as app_mod
+from tinsley_agent.config import RuntimeConfig, sanitize_guest_username
+from tinsley_agent.files import PathTraversalError, resolve_safe_path
 
 
 def test_custom_guest_username_config_and_path_guard(tmp_path: Path) -> None:
@@ -26,9 +26,9 @@ def test_custom_guest_username_config_and_path_guard(tmp_path: Path) -> None:
     assert cfg.home_root == Path("/home/tinsley-vm-kali-1")
     assert cfg.root_password == "RootPassword!1"
 
-    assert sanitize_guest_username("root") == "ntsc"
-    assert sanitize_guest_username("bad;user") == "ntsc"
-    assert sanitize_guest_username(None) == "ntsc"
+    assert sanitize_guest_username("root") == "tinsley"
+    assert sanitize_guest_username("bad;user") == "tinsley"
+    assert sanitize_guest_username(None) == "tinsley"
 
     home = tmp_path / "tinsley-vm-kali-1"
     home.mkdir()
@@ -82,7 +82,7 @@ async def test_set_root_password_endpoint_auth_and_validation(
         bad_nl = await client.post(
             "/v1/credentials/root",
             headers={"Authorization": "Bearer secret-token-xyz"},
-            json={"password": "bad\nntsc:hacked"},
+            json={"password": "bad\ntinsley:hacked"},
         )
         assert bad_nl.status == 400
 

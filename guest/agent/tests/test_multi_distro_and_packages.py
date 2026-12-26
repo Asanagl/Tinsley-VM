@@ -7,16 +7,16 @@ from pathlib import Path
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
-from ntscvm_agent.app import create_app
-from ntscvm_agent.apt_mirror import select_fastest_mirror
-from ntscvm_agent.bootstrap import ensure_root_resized
-from ntscvm_agent.config import RuntimeConfig, detect_os_release
-from ntscvm_agent.packages import (
+from tinsley_agent.app import create_app
+from tinsley_agent.apt_mirror import select_fastest_mirror
+from tinsley_agent.bootstrap import ensure_root_resized
+from tinsley_agent.config import RuntimeConfig, detect_os_release
+from tinsley_agent.packages import (
     get_package_catalog,
     install_toolkits,
     resolve_packages_for_distro,
 )
-from ntscvm_agent.proxy import apply_proxy
+from tinsley_agent.proxy import apply_proxy
 
 
 def test_detect_os_release_all_supported_distros(tmp_path: Path) -> None:
@@ -219,7 +219,7 @@ async def test_btrfs_subvolume_root_resize_and_agent_security_hardening(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    import ntscvm_agent.app as app_mod
+    import tinsley_agent.app as app_mod
 
     cmds: list[list[str]] = []
 
@@ -236,12 +236,12 @@ async def test_btrfs_subvolume_root_resize_and_agent_security_hardening(
     assert ["btrfs", "filesystem", "resize", "max", "/"] in cmds
 
     # Raw multipart filename path traversal rejection + exec timeout_sec=None + bool port rejection
-    home = tmp_path / "home" / "ntsc"
+    home = tmp_path / "home" / "tinsley"
     home.mkdir(parents=True)
     app = create_app(RuntimeConfig(agent_token="tok", home_root=home))
     async with TestClient(TestServer(app)) as client:
         headers = {"Authorization": "Bearer tok"}
-        boundary = "----ntscvmtestboundary"
+        boundary = "----tinsleytestboundary"
         raw_multipart = (
             f"--{boundary}\r\n"
             'Content-Disposition: form-data; name="file"; filename="../.ssh/authorized_keys"\r\n'
@@ -272,7 +272,7 @@ async def test_btrfs_subvolume_root_resize_and_agent_security_hardening(
 
         # Simulate POSIX missing guest user -> must fail closed with 503 (never fall back to root)
         monkeypatch.setattr(app_mod, "_is_posix", lambda: True)
-        monkeypatch.setattr(app_mod, "get_guest_identity", lambda username="ntsc": None)
+        monkeypatch.setattr(app_mod, "get_guest_identity", lambda username="tinsley": None)
         r_fail_closed = await client.post("/v1/exec", headers=headers, json={"command": "id"})
         assert r_fail_closed.status == 503
 
@@ -282,8 +282,8 @@ async def test_custom_packages_validation_search_and_http_endpoints(
     monkeypatch,
 ) -> None:
     import pytest
-    import ntscvm_agent.app as app_mod
-    from ntscvm_agent.packages import install_toolkits, search_packages, validate_package_name
+    import tinsley_agent.app as app_mod
+    from tinsley_agent.packages import install_toolkits, search_packages, validate_package_name
 
     # Validation accepts valid names and rejects flags/shell metacharacters/traversal
     for ok_name in ("g++", "python3.12", "libssl-dev", "Thunar", "htop"):
@@ -404,7 +404,7 @@ async def test_custom_packages_validation_search_and_http_endpoints(
 
 
 async def test_custom_de_package_auto_adds_vnc_xrdp_bridge(tmp_path: Path) -> None:
-    from ntscvm_agent.packages import install_toolkits, resolve_packages_for_distro
+    from tinsley_agent.packages import install_toolkits, resolve_packages_for_distro
 
     # Verify per-distro icon & wallpaper packages exist in desktop toolkit
     assert "kali-themes" in resolve_packages_for_distro("desktop", "kali")

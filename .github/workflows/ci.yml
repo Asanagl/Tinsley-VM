@@ -60,7 +60,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path runtime/qemu, target/release | Out-Null
-          New-Item -ItemType File -Force -Path target/release/ntscvm.exe | Out-Null
+          New-Item -ItemType File -Force -Path target/release/tinsley.exe | Out-Null
       - name: Check Tauri Rust formatting
         run: cargo fmt --manifest-path app/src-tauri/Cargo.toml -- --check
       - name: Run Tauri Clippy

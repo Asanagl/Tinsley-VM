@@ -615,7 +615,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = React.memo(
   const activeInstance =
     instances.find((i) => i.id === activeInstanceId) ?? instances[0];
   const activeGuestUser =
-    activeInstance?.guest_username || accountCreds?.username || 'ntsc';
+    activeInstance?.guest_username || accountCreds?.username || 'tinsley';
   const vmRunning = runtime.state === 'Running';
   const anyVmActive =
     vmRunning ||

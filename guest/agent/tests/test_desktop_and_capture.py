@@ -6,10 +6,10 @@ from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from ntscvm_agent.app import create_app
-from ntscvm_agent.capture import CaptureManager
-from ntscvm_agent.config import RuntimeConfig
-from ntscvm_agent.desktop import DesktopManager, encode_rfb_vnc_password, generate_vnc_passwd_bytes
+from tinsley_agent.app import create_app
+from tinsley_agent.capture import CaptureManager
+from tinsley_agent.config import RuntimeConfig
+from tinsley_agent.desktop import DesktopManager, encode_rfb_vnc_password, generate_vnc_passwd_bytes
 
 
 class _FakeProc:
@@ -139,7 +139,7 @@ async def test_capture_start_conflict_and_stop(tmp_path: Path) -> None:
         d_start = await r_start.json()
         assert d_start["status"] == "started"
         assert d_start["rel_path"] == "captures/lab-01.pcapng"
-        assert recorded_cmds[0][:7] == ["tcpdump", "-i", "eth0", "-U", "-Z", "ntsc", "-w"]
+        assert recorded_cmds[0][:7] == ["tcpdump", "-i", "eth0", "-U", "-Z", "tinsley", "-w"]
         assert "--" in recorded_cmds[0]
 
         # Flag injection in bpf_filter or interface must return 400
@@ -178,13 +178,58 @@ async def test_capture_start_conflict_and_stop(tmp_path: Path) -> None:
         assert d_stop["size_bytes"] > 0
 
 
+async def test_capture_uses_configured_guest_username(tmp_path: Path) -> None:
+    recorded_cmds: list[list[str]] = []
+
+    async def fake_spawn(cmd: list[str]) -> _FakeProc:
+        recorded_cmds.append(cmd)
+        out_path = Path(cmd[cmd.index("-w") + 1])
+        return _FakeProc(out_path)
+
+    cfg = RuntimeConfig(
+        agent_token="tok",
+        home_root=tmp_path,
+        guest_username="tinsley-vm-kali-1",
+    )
+    app = create_app(
+        cfg,
+        capture_manager=CaptureManager(
+            captures_dir=tmp_path / "captures",
+            spawn_fn=fake_spawn,
+            guest_username=cfg.guest_username,
+        ),
+    )
+
+    async with TestClient(TestServer(app)) as client:
+        r = await client.post(
+            "/v1/capture/start",
+            headers={"Authorization": "Bearer tok"},
+            json={"name": "custom-user", "interface": "eth0"},
+        )
+        assert r.status == 200
+        assert recorded_cmds[0][:7] == [
+            "tcpdump",
+            "-i",
+            "eth0",
+            "-U",
+            "-Z",
+            "tinsley-vm-kali-1",
+            "-w",
+        ]
+        r_stop = await client.post(
+            "/v1/capture/stop",
+            headers={"Authorization": "Bearer tok"},
+        )
+        assert r_stop.status == 200
+
+
 async def test_rfb_vnc_password_encoding_and_fallback(tmp_path: Path, monkeypatch) -> None:
     # Verified bit-exact against RFB 3.8 / TigerVNC / noVNC DESECBCipher
     assert encode_rfb_vnc_password("password").hex() == "dbd83cfd727a1458"
     assert encode_rfb_vnc_password("a1b2c3d4e5f6").hex() == "ef389dce3df9263a"
 
     # Even when neither vncpasswd nor tigervncpasswd exists, fallback succeeds cleanly
-    monkeypatch.setattr("ntscvm_agent.desktop.find_vncpasswd_binary", lambda: None)
+    monkeypatch.setattr("tinsley_agent.desktop.find_vncpasswd_binary", lambda: None)
     raw = await generate_vnc_passwd_bytes("a1b2c3d4e5f6")
     assert raw.hex() == "ef389dce3df9263a"
 
@@ -197,7 +242,7 @@ async def test_rfb_vnc_password_encoding_and_fallback(tmp_path: Path, monkeypatc
 
 
 def test_desktop_defaults_icons_wallpaper_and_multi_de_session(tmp_path: Path) -> None:
-    from ntscvm_agent.desktop import (
+    from tinsley_agent.desktop import (
         detect_default_gtk_theme,
         detect_default_icon_theme,
         detect_default_wallpaper,
@@ -290,7 +335,7 @@ def test_desktop_defaults_icons_wallpaper_and_multi_de_session(tmp_path: Path) -
     assert "startxfce4" in xfce_lines
 
     # _ensure_xstartup must rewrite agent-managed XFCE script when GNOME is installed later
-    import ntscvm_agent.desktop as desktop_mod
+    import tinsley_agent.desktop as desktop_mod
 
     orig_which = desktop_mod.shutil.which
     try:

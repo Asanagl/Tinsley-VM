@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Tinsley-VM",
   "version": "0.3.0",
-  "identifier": "org.ntscvm.cage",
+  "identifier": "org.tinsley.vm",
   "build": {
     "beforeDevCommand": "pnpm --dir ../ui dev",
     "devUrl": "http://localhost:1420",
@@ -46,7 +46,7 @@
     ],
     "resources": {
       "../../runtime/qemu/": "runtime/qemu/",
-      "../../target/release/ntscvm.exe": "ntscvm.exe",
+      "../../target/release/tinsley.exe": "tinsley.exe",
       "../../images-manifest.json": "images-manifest.json",
       "../../dependencies.json": "dependencies.json"
     },

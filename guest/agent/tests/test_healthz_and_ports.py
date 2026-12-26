@@ -6,9 +6,9 @@ from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from ntscvm_agent.app import create_app
-from ntscvm_agent.config import RuntimeConfig
-from ntscvm_agent.metrics import MetricsCollector
+from tinsley_agent.app import create_app
+from tinsley_agent.config import RuntimeConfig
+from tinsley_agent.metrics import MetricsCollector
 
 
 def _setup_fake_proc_and_sys(tmp_path: Path) -> tuple[Path, Path]:
@@ -64,7 +64,7 @@ def _setup_fake_proc_and_sys(tmp_path: Path) -> tuple[Path, Path]:
 
 async def test_healthz_metrics_and_listening_ports(tmp_path: Path) -> None:
     proc, sys_net = _setup_fake_proc_and_sys(tmp_path)
-    home = tmp_path / "home" / "ntsc"
+    home = tmp_path / "home" / "tinsley"
     home.mkdir(parents=True)
 
     cfg = RuntimeConfig(
@@ -96,7 +96,7 @@ async def test_healthz_metrics_and_listening_ports(tmp_path: Path) -> None:
 
 
 def test_detect_primary_interface_fallback(tmp_path: Path) -> None:
-    from ntscvm_agent.metrics import detect_primary_interface
+    from tinsley_agent.metrics import detect_primary_interface
 
     sys_net = tmp_path / "sys_net"
     (sys_net / "lo" / "statistics").mkdir(parents=True)
@@ -108,7 +108,7 @@ def test_discover_listening_ports_caches_unchanged_inodes_and_early_exits(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    from ntscvm_agent.metrics import MetricsCollector
+    from tinsley_agent.metrics import MetricsCollector
 
     proc, sys_net = _setup_fake_proc_and_sys(tmp_path)
     (proc / "net" / "tcp").write_text(
@@ -136,7 +136,7 @@ def test_discover_listening_ports_caches_unchanged_inodes_and_early_exits(
         calls += 1
         return links[Path(path)]
 
-    monkeypatch.setattr("ntscvm_agent.metrics.os.readlink", fake_readlink)
+    monkeypatch.setattr("tinsley_agent.metrics.os.readlink", fake_readlink)
     collector = MetricsCollector(proc_root=proc, sys_net_root=sys_net, home_root=tmp_path)
 
     # First poll scans until inode 1001 is found and skips scanning later PIDs when early-exit hits

@@ -35,7 +35,7 @@
 
   <Applications>
     <Application
-      Id="NtscVMCage"
+      Id="TinsleyVM"
       Executable="Tinsley-VM.exe"
       EntryPoint="Windows.FullTrustApplication">
       <uap:VisualElements
@@ -49,10 +49,10 @@
       <Extensions>
         <uap5:Extension
           Category="windows.appExecutionAlias"
-          Executable="ntscvm.exe"
+          Executable="tinsley.exe"
           EntryPoint="Windows.FullTrustApplication">
           <uap5:AppExecutionAlias>
-            <uap5:ExecutionAlias Alias="ntscvm.exe" />
+            <uap5:ExecutionAlias Alias="tinsley.exe" />
           </uap5:AppExecutionAlias>
         </uap5:Extension>
       </Extensions>

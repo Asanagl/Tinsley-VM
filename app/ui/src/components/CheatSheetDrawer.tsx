@@ -38,7 +38,7 @@ const CATEGORIES: CheatSheetCategory[] = [
     id: 'tcpdump',
     labelKey: 'cheatsheet.cats.tcpdump',
     items: [
-      { id: 'tcpdump-any', titleKey: 'cheatsheet.items.tcpdumpAny', cmd: 'sudo tcpdump -ni any -s0 -w /home/ntsc/captures/lab.pcapng' },
+      { id: 'tcpdump-any', titleKey: 'cheatsheet.items.tcpdumpAny', cmd: 'sudo tcpdump -ni any -s0 -w /home/tinsley/captures/lab.pcapng' },
       { id: 'tcpdump-hex', titleKey: 'cheatsheet.items.tcpdumpHex', cmd: 'sudo tcpdump -nnXXi any port 8080' },
       { id: 'tshark-http', titleKey: 'cheatsheet.items.tsharkHttp', cmd: 'tshark -i any -Y http.request -T fields -e http.host -e http.request.uri' },
     ],

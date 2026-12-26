@@ -1,7 +1,7 @@
 [workspace]
 members = [
-    "crates/ntscvm-core",
-    "crates/ntscvm-cli",
+    "crates/tinsley-core",
+    "crates/tinsley-cli",
     "xtask",
 ]
 exclude = [
@@ -13,7 +13,7 @@ resolver = "2"
 version = "0.3.0"
 edition = "2024"
 license = "MIT"
-authors = ["NtscVM-Cage Contributors"]
+authors = ["Tinsley-VM Contributors"]
 
 [workspace.dependencies]
 anyhow = "1"

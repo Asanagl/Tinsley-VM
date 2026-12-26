@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from ntscvm_agent.bootstrap import configure_guest_network
-from ntscvm_agent.config import RuntimeConfig
-from ntscvm_agent.proxy import apply_proxy
+from tinsley_agent.bootstrap import configure_guest_network
+from tinsley_agent.config import RuntimeConfig
+from tinsley_agent.proxy import apply_proxy
 
 
 def test_runtime_config_parses_network_payload_and_falls_back_safely() -> None:
@@ -54,8 +54,8 @@ def test_runtime_config_parses_network_payload_and_falls_back_safely() -> None:
 
 
 def test_apply_proxy_uses_configured_gateway_ip(tmp_path: Path) -> None:
-    apt_conf = tmp_path / "99ntscvm-proxy"
-    profile = tmp_path / "ntscvm-proxy.sh"
+    apt_conf = tmp_path / "99tinsley-proxy"
+    profile = tmp_path / "tinsley-proxy.sh"
     dnf_conf = tmp_path / "dnf.conf"
     dnf_conf.write_text("[main]\n", encoding="utf-8")
 
@@ -119,13 +119,13 @@ def test_configure_guest_network_writes_systemd_units_and_cleans_lan_unit(tmp_pa
     assert res["lan_iface"] == "eth1"
     assert res["primary_changed"] is True
 
-    primary_unit = (netd_dir / "05-ntscvm.network").read_text(encoding="utf-8")
+    primary_unit = (netd_dir / "05-tinsley.network").read_text(encoding="utf-8")
     assert "MACAddress=52:54:00:aa:bb:cc" in primary_unit
     assert "Address=192.168.50.20/24" in primary_unit
     assert "Gateway=192.168.50.2" in primary_unit
     assert "DNS=192.168.50.3" in primary_unit
 
-    lan_unit = (netd_dir / "06-ntscvm-lan.network").read_text(encoding="utf-8")
+    lan_unit = (netd_dir / "06-tinsley-lan.network").read_text(encoding="utf-8")
     assert "MACAddress=52:54:01:11:22:33" in lan_unit
     assert "Address=10.20.0.15/24" in lan_unit
     assert "Gateway=" not in lan_unit
@@ -134,7 +134,7 @@ def test_configure_guest_network_writes_systemd_units_and_cleans_lan_unit(tmp_pa
     assert ["ip", "route", "replace", "default", "via", "192.168.50.2", "dev", "eth0"] in cmds
     assert ["ip", "addr", "add", "10.20.0.15/24", "dev", "eth1"] in cmds
 
-    # Switching back to NAT removes stale 06-ntscvm-lan.network
+    # Switching back to NAT removes stale 06-tinsley-lan.network
     nat_cfg = RuntimeConfig(
         network_mode="nat",
         primary_subnet_cidr="10.0.2.0/24",
@@ -146,4 +146,4 @@ def test_configure_guest_network_writes_systemd_units_and_cleans_lan_unit(tmp_pa
         systemd_network_dir=netd_dir,
     )
     asyncio.run(configure_guest_network(nat_cfg, run_cmd=fake_run))
-    assert not (netd_dir / "06-ntscvm-lan.network").exists()
+    assert not (netd_dir / "06-tinsley-lan.network").exists()

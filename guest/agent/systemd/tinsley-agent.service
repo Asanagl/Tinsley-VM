@@ -1,0 +1,20 @@
+[Unit]
+Description=Tinsley-VM Guest Agent
+Documentation=https://github.com/Asanagl/Tinsley-VM
+ConditionPathExists=/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw
+After=local-fs.target systemd-modules-load.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/tinsley-agent
+Environment=PYTHONUNBUFFERED=1
+Environment=TINSLEY_AGENT_HOST=0.0.0.0
+Environment=TINSLEY_AGENT_PORT=7700
+ExecStart=/usr/bin/python3 -m tinsley_agent
+Restart=on-failure
+RestartSec=2
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

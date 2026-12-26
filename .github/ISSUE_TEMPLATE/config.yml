@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: 🔒 安全漏洞私密上报 (Security Advisories)
-    url: https://github.com/Asanagl/NtscVM-Cage/security/advisories/new
+    url: https://github.com/Asanagl/Tinsley-VM/security/advisories/new
     about: 涉及提权、命令注入、Token 泄漏或隔离绕过问题，请勿在公开 Issue 提交，点击此处私密报告。
   - name: 📖 架构文档与接口契约
-    url: https://github.com/Asanagl/NtscVM-Cage/blob/main/docs/ARCHITECTURE.md
+    url: https://github.com/Asanagl/Tinsley-VM/blob/main/docs/ARCHITECTURE.md
     about: 提交问题前可先查阅设计文档与常见环境排查说明。

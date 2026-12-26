@@ -30,7 +30,7 @@ venv/
 *.dll
 *.msix
 *.zip
-ntscvm.lock
+tinsley-vm.lock
 secrets.json
 fw_cfg.json
 runtime.json

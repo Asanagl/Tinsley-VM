@@ -192,7 +192,7 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
   it('shows non-C drive warning banner with consequences and renders Overview telemetry & Reset dialog', async () => {
     resetMockState({
       install_drive: {
-        exe_path: 'E:\\Tools\\NtscVM-Cage\\NtscVM-Cage.exe',
+        exe_path: 'E:\\Tools\\Tinsley-VM\\Tinsley-VM.exe',
         exe_drive: 'E:',
         system_drive: 'C:',
         on_system_drive: false,
@@ -646,18 +646,18 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
     fireEvent.change(input, { target: { files: [file] } });
 
     await waitFor(() => {
-      expect(uploadSpy).toHaveBeenCalledWith('/home/ntsc', 'exploit.py', 'AQIDBA==');
+      expect(uploadSpy).toHaveBeenCalledWith('/home/tinsley', 'exploit.py', 'AQIDBA==');
       expect(screen.getByText('exploit.py')).toBeInTheDocument();
     });
 
     const dlBtns = screen.getAllByRole('button', { name: /^Download$/i });
     fireEvent.click(dlBtns[0]);
     await waitFor(() => {
-      expect(downloadSpy).toHaveBeenCalledWith('/home/ntsc/exploit.py', undefined);
+      expect(downloadSpy).toHaveBeenCalledWith('/home/tinsley/exploit.py', undefined);
     });
 
     resetMockState();
-    const cleanList = await ipc.listFiles('/home/ntsc');
+    const cleanList = await ipc.listFiles('/home/tinsley');
     expect(cleanList.some((e) => e.name === 'exploit.py')).toBe(false);
   });
 
@@ -810,7 +810,7 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
     resetMockState({
       runtime: {
         state: 'Error',
-        error_message: 'VM booted but ntscvm-agent did not become ready within 60s',
+        error_message: 'VM booted but tinsley-agent did not become ready within 60s',
       },
     });
     render(<App initialPage="overview" />);
@@ -825,7 +825,7 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
     });
   });
 
-  it('reconciles ntscvm://snapshot push events monotonically by seq and enforces 15s poll floor when push_active', async () => {
+  it('reconciles tinsley://snapshot push events monotonically by seq and enforces 15s poll floor when push_active', async () => {
     // Preload dynamically imported Tauri modules before enabling fake timers
     await import('@tauri-apps/api/core');
     await import('@tauri-apps/api/event');
@@ -844,25 +844,25 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
     window.__TAURI_INTERNALS__ = { invoke: invokeMock };
     try {
       const { result, unmount } = renderHook(() => useVmSnapshot(2000));
-      for (let i = 0; i < 10 && (result.current.snapshot?.seq !== 10 || !eventListeners.has('ntscvm://snapshot')); i++) {
+      for (let i = 0; i < 10 && (result.current.snapshot?.seq !== 10 || !eventListeners.has('tinsley://snapshot')); i++) {
         await act(async () => {
           await Promise.resolve();
         });
       }
       expect(result.current.snapshot?.seq).toBe(10);
-      expect(eventListeners.has('ntscvm://snapshot')).toBe(true);
+      expect(eventListeners.has('tinsley://snapshot')).toBe(true);
 
       // Push older or equal seq -> ignored
       act(() => {
-        eventListeners.get('ntscvm://snapshot')?.({ payload: s9 });
-        eventListeners.get('ntscvm://snapshot')?.({ payload: { ...s10, health: s10.health ? { ...s10.health, ram_used_mb: 888 } : null } });
+        eventListeners.get('tinsley://snapshot')?.({ payload: s9 });
+        eventListeners.get('tinsley://snapshot')?.({ payload: { ...s10, health: s10.health ? { ...s10.health, ram_used_mb: 888 } : null } });
       });
       expect(result.current.snapshot?.seq).toBe(10);
       expect(result.current.snapshot?.health?.ram_used_mb).toBe(512);
 
       // Push newer seq -> accepted
       act(() => {
-        eventListeners.get('ntscvm://snapshot')?.({ payload: s11 });
+        eventListeners.get('tinsley://snapshot')?.({ payload: s11 });
       });
       expect(result.current.snapshot?.seq).toBe(11);
       expect(result.current.snapshot?.health?.ram_used_mb).toBe(640);
@@ -893,13 +893,13 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
       expect(invokeMock.mock.calls.length).toBe(callsAfterInit + 1);
 
       unmount();
-      expect(unlistenMock).toHaveBeenCalledWith('ntscvm://snapshot');
+      expect(unlistenMock).toHaveBeenCalledWith('tinsley://snapshot');
     } finally {
       window.__TAURI_INTERNALS__ = prev;
     }
   });
 
-  it('immediately unlistens ntscvm://snapshot if listen() resolves after unmount (StrictMode safe)', async () => {
+  it('immediately unlistens tinsley://snapshot if listen() resolves after unmount (StrictMode safe)', async () => {
     const prev = window.__TAURI_INTERNALS__;
     window.__TAURI_INTERNALS__ = { invoke: vi.fn().mockResolvedValue(await ipc.getSnapshot()) };
     const eventMod = await import('@tauri-apps/api/event');
@@ -995,7 +995,7 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
     // Failure rollback clears dirty state so subsequent snapshot push updates sync through without remounting
     unmount();
 
-    // Verify rollback clears dirty in-place via live ntscvm://snapshot event while SettingsPage stays mounted
+    // Verify rollback clears dirty in-place via live tinsley://snapshot event while SettingsPage stays mounted
     resetMockState({ config: { fast_boot: false, close_to_tray: false, idle_reclaim: false } });
     const baseSnap = await ipc.getSnapshot();
     const failPrev = window.__TAURI_INTERNALS__;
@@ -1020,7 +1020,7 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
       });
       // Push external snapshot with fast_boot: true; must update because dirty was cleared on rollback
       act(() => {
-        eventListeners.get('ntscvm://snapshot')?.({
+        eventListeners.get('tinsley://snapshot')?.({
           payload: { ...baseSnap, config: { ...baseSnap.config, fast_boot: true }, seq: (baseSnap.seq ?? 0) + 10 },
         });
       });

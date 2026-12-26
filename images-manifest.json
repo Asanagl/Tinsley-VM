@@ -10,7 +10,7 @@
       "variant": "base",
       "version": "0.1.0",
       "filename": "debian13-base-0.1.0.qcow2",
-      "description": "Debian 13 (Trixie) prebuilt CLI & networking lab base image with ntscvm-agent",
+      "description": "Debian 13 (Trixie) prebuilt CLI & networking lab base image with tinsley-agent",
       "backingFile": null,
       "format": "qcow2",
       "compression": "zlib",
@@ -18,7 +18,7 @@
       "sizeBytes": 589168640,
       "algorithm": "SHA256",
       "sha256": "a2f1db7ce2e38e127eb5670995fd81ec5d30d4c3abc7bdc06a3d4490d0a2e599",
-      "status": "ready",
+      "status": "deprecated",
       "mirrors": [
         {
           "name": "github-release",
@@ -49,7 +49,7 @@
       "sizeBytes": 1023803392,
       "algorithm": "SHA256",
       "sha256": "a3f5623ee0e1d2390c3c3e87d7c7e1490ec8d996c39d5657682a8ee7a6570e3b",
-      "status": "ready",
+      "status": "deprecated",
       "mirrors": [
         {
           "name": "github-release",

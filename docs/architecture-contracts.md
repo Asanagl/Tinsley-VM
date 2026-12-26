@@ -1,14 +1,14 @@
-# NtscVM-Cage Cross-Layer Architecture Contracts
+# Tinsley-VM Cross-Layer Architecture Contracts
 
-> **Authority**: This specification defines the authoritative wire protocols, JSON schemas, domain DTOs, state machines, and dual-disk lifecycle contracts across `ntscvm-core` (Rust), `ntscvm-cli` (Rust), `app/src-tauri` + `app/ui` (Tauri v2 + React 19 TypeScript), `guest/agent` (`ntscvm-agent` Python 3 `asyncio`/`aiohttp`), and `xtask`. All layers MUST strictly conform to these contracts and [`plan.md`](../plan.md) Sections 5–10.
+> **Authority**: This specification defines the authoritative wire protocols, JSON schemas, domain DTOs, state machines, and dual-disk lifecycle contracts across `tinsley-core` (Rust), `tinsley-cli` (Rust), `app/src-tauri` + `app/ui` (Tauri v2 + React 19 TypeScript), `guest/agent` (`tinsley-agent` Python 3 `asyncio`/`aiohttp`), and `xtask`. All layers MUST strictly conform to these contracts and [`plan.md`](../plan.md) Sections 5–10.
 
 ---
 
 ## 1. Global Serialization & Naming Conventions
 
-1. **JSON Field Casing**: **Canonical `snake_case`** across ALL JSON struct fields (`ntscvm-core` DTOs, Tauri IPC payloads, `config.json`, `runtime.json`, `fw_cfg.json`, `images-manifest.json`, `dependencies.json`, `events.jsonl`, and `ntscvm-agent` HTTP/WebSocket APIs).
+1. **JSON Field Casing**: **Canonical `snake_case`** across ALL JSON struct fields (`tinsley-core` DTOs, Tauri IPC payloads, `config.json`, `runtime.json`, `fw_cfg.json`, `images-manifest.json`, `dependencies.json`, `events.jsonl`, and `tinsley-agent` HTTP/WebSocket APIs).
    - Examples: `host_port`, `guest_port`, `bind_addr`, `auto_detected`, `memory_mb`, `agent_token`, `whpx_available`.
-   - *Resilience rule*: Rust DTOs in `crates/ntscvm-core/src/arch.rs` include `#[serde(alias = "...")]` for alternative field/variant spellings during deserialization, and serialize deterministically to the canonical field names below.
+   - *Resilience rule*: Rust DTOs in `crates/tinsley-core/src/arch.rs` include `#[serde(alias = "...")]` for alternative field/variant spellings during deserialization, and serialize deterministically to the canonical field names below.
 2. **Enum Wire Representation**:
    - `VmState` (PascalCase matching `plan.md` §5.3 state machine & UI `types.ts`, with lowercase serde aliases accepted):
      `"Uninitialized" | "Downloading" | "Stopped" | "Starting" | "Running" | "Stopping" | "Resetting" | "Error"`
@@ -25,9 +25,9 @@
 
 ---
 
-## 2. Shared Domain DTOs (`ntscvm_core::arch` ↔ Tauri IPC ↔ TypeScript UI)
+## 2. Shared Domain DTOs (`tinsley_core::arch` ↔ Tauri IPC ↔ TypeScript UI)
 
-### 2.1 `VmConfig` (`%USERPROFILE%\.ntscvm-cage\config.json`)
+### 2.1 `VmConfig` (`%USERPROFILE%\.tinsley-vm\config.json`)
 
 ```json
 {
@@ -35,7 +35,7 @@
   "vcpus": 2,
   "memory_mb": 1536,
   "accel": "whpx",
-  "storage_dir": "C:\\Users\\Student\\.ntscvm-cage",
+  "storage_dir": "C:\\Users\\Student\\.tinsley-vm",
   "apt_mirror": "auto",
   "host_proxy_port": null,
   "port_forwards": [
@@ -90,7 +90,7 @@
     "bind_addr": "0.0.0.0"
   }
   ```
-  *(Rust `DetectedPort` accepts `process` as serde alias for `process_name`, and `guest_port` as alias for `port`, seamlessly bridging `ntscvm-agent` `/v1/healthz` and Tauri UI.)*
+  *(Rust `DetectedPort` accepts `process` as serde alias for `process_name`, and `guest_port` as alias for `port`, seamlessly bridging `tinsley-agent` `/v1/healthz` and Tauri UI.)*
 
 ### 2.3 `DoctorCheck` & `DoctorReport` (plan.md §7.3 & §12)
 
@@ -191,10 +191,10 @@ Mandatory checks performed by `doctor` (plan.md §7.3):
 ## 3. `fw_cfg` Runtime Injection Schema (plan.md §4 & §7.1)
 
 - **Host QEMU Flag**:
-  `-fw_cfg name=opt/ntscvm/runtime,file=<STORAGE_ROOT>\vm\fw_cfg.json`
+  `-fw_cfg name=opt/tinsley/runtime,file=<STORAGE_ROOT>\vm\fw_cfg.json`
 - **Guest Kernel Path**:
-  `/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw`
-  *(With `NTSCVM_FW_CFG_PATH` environment variable override for local testing outside QEMU.)*
+  `/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw`
+  *(With `TINSLEY_FW_CFG_PATH` environment variable override for local testing outside QEMU.)*
 
 ### Exact `FwCfgPayload` JSON Schema
 
@@ -203,29 +203,29 @@ Mandatory checks performed by `doctor` (plan.md §7.3):
   "schema_version": 1,
   "agent_token": "8f4e2b9c7a1d6034e5f812a93c7b4d0e6f1a2b3c4d5e6f708192a3b4c5d6e7f8",
   "ssh_public_keys": [
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... ntscvm-host"
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... tinsley-host"
   ],
-  "hostname": "ntscvm",
+  "hostname": "tinsley",
   "desktop_mode": "none",
   "host_proxy_port": null,
   "auto_apt_mirror": true
 }
 ```
 
-### Guest Boot Processing Order (`ntscvm-agent`)
+### Guest Boot Processing Order (`tinsley-agent`)
 
-1. Load `FwCfgPayload` from `NTSCVM_FW_CFG_PATH` or `/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw` (stripping trailing NUL bytes).
+1. Load `FwCfgPayload` from `TINSLEY_FW_CFG_PATH` or `/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw` (stripping trailing NUL bytes).
 2. Activate `agent_token` authentication middleware on `:7700`.
 3. Expand root partition idempotently (`growpart /dev/vda 1` + `resize2fs`).
-4. Format `/dev/vdb` (`home.qcow2`) as `ext4` on first boot if unformatted, mount to `/home`, and initialize `/home/ntsc` + `/home/ntsc/captures` owned by `ntsc:ntsc`.
-5. Provision `ssh_public_keys` idempotently into `/home/ntsc/.ssh/authorized_keys` (`0700` / `0600`).
-6. Sync or clear `http://10.0.2.2:<host_proxy_port>` in `/etc/apt/apt.conf.d/99ntscvm-proxy` and `/etc/profile.d/ntscvm-proxy.sh`.
+4. Format `/dev/vdb` (`home.qcow2`) as `ext4` on first boot if unformatted, mount to `/home`, and initialize `/home/tinsley` + `/home/tinsley/captures` owned by `tinsley:tinsley`.
+5. Provision `ssh_public_keys` idempotently into `/home/tinsley/.ssh/authorized_keys` (`0700` / `0600`).
+6. Sync or clear `http://10.0.2.2:<host_proxy_port>` in `/etc/apt/apt.conf.d/99tinsley-proxy` and `/etc/profile.d/tinsley-proxy.sh`.
 7. Run idempotent first-boot Debian 13 APT mirror speed probe when `auto_apt_mirror == true`.
 8. Start initial desktop mode if `desktop_mode` is `"vnc"` or `"rdp"` (`"xrdp"`).
 
 ---
 
-## 4. Guest `ntscvm-agent` Wire Protocol (`:7700`, Bearer Token)
+## 4. Guest `tinsley-agent` Wire Protocol (`:7700`, Bearer Token)
 
 ### 4.1 Authentication Middleware
 
@@ -236,7 +236,7 @@ Mandatory checks performed by `doctor` (plan.md §7.3):
 
 ### 4.2 `GET /v1/healthz`
 
-Returns `200 OK` (`AgentHealthzWire` in `ntscvm_core::arch`, converted to `HealthSnapshot` via `HealthSnapshot::from_agent_wire`):
+Returns `200 OK` (`AgentHealthzWire` in `tinsley_core::arch`, converted to `HealthSnapshot` via `HealthSnapshot::from_agent_wire`):
 
 ```json
 {
@@ -300,7 +300,7 @@ Returns `200 OK` (`AgentHealthzWire` in `ntscvm_core::arch`, converted to `Healt
   ```json
   {
     "command": "ip -br addr",
-    "cwd": "/home/ntsc",
+    "cwd": "/home/tinsley",
     "timeout_sec": 30
   }
   ```
@@ -358,14 +358,14 @@ Enforces session mutex between `TigerVNC (:5901) + websockify (:6080)` and `xrdp
   {
     "enabled": true,
     "proxy_url": "http://10.0.2.2:7890",
-    "apt_conf_path": "/etc/apt/apt.conf.d/99ntscvm-proxy",
-    "profile_path": "/etc/profile.d/ntscvm-proxy.sh"
+    "apt_conf_path": "/etc/apt/apt.conf.d/99tinsley-proxy",
+    "profile_path": "/etc/profile.d/tinsley-proxy.sh"
   }
   ```
 
 ### 4.8 File Operations (`GET /v1/files`, `POST /v1/files/upload`, `GET /v1/files/download`)
 
-All paths are strictly confined beneath `/home/ntsc` (path traversal outside `/home/ntsc` returns `403 Forbidden`).
+All paths are strictly confined beneath `/home/tinsley` (path traversal outside `/home/tinsley` returns `403 Forbidden`).
 
 1. **`GET /v1/files?path=<rel_or_home_path>`** → `200 OK` (`FileListResponse`):
    ```json
@@ -404,7 +404,7 @@ All paths are strictly confined beneath `/home/ntsc` (path traversal outside `/h
     "status": "started",
     "name": "http-lab",
     "interface": "eth0",
-    "file_path": "/home/ntsc/captures/http-lab.pcapng",
+    "file_path": "/home/tinsley/captures/http-lab.pcapng",
     "rel_path": "captures/http-lab.pcapng"
   }
   ```
@@ -413,7 +413,7 @@ All paths are strictly confined beneath `/home/ntsc` (path traversal outside `/h
   {
     "status": "stopped",
     "name": "http-lab",
-    "file_path": "/home/ntsc/captures/http-lab.pcapng",
+    "file_path": "/home/tinsley/captures/http-lab.pcapng",
     "rel_path": "captures/http-lab.pcapng",
     "size_bytes": 148204
   }
@@ -446,14 +446,14 @@ Mutable Runtime VirtIO Disks (<STORAGE_ROOT>\vm\):
 | Transition / Action | Allowed From `VmState` | `system.qcow2` Action | `home.qcow2` Action | Post-State |
 | :--- | :--- | :--- | :--- | :--- |
 | **Initial Provisioning** | `Uninitialized` / `Downloading` | `qemu-img create -f qcow2 -F qcow2 -b <tier_img> system.qcow2 32G` | `qemu-img create -f qcow2 home.qcow2 32G` (if absent) | `Stopped` |
-| **Reset System (`ResetMode::SystemOnly`)** | `Stopped` / `Error` | Delete & recreate `32G` overlay on current tier backing image | **Untouched (`/home/ntsc` 100% preserved)** | `Stopped` |
+| **Reset System (`ResetMode::SystemOnly`)** | `Stopped` / `Error` | Delete & recreate `32G` overlay on current tier backing image | **Untouched (`/home/tinsley` 100% preserved)** | `Stopped` |
 | **Factory Reset (`ResetMode::Factory`)** | `Stopped` / `Error` | Delete & recreate `32G` overlay | Delete & recreate empty `32G` qcow2 | `Stopped` |
-| **Upgrade Base → Desktop (`ResetMode::UpgradeDesktop`)** | `Stopped` / `Error` (after `desktop` layer verified) | Delete & recreate `32G` overlay backed by `debian13-desktop-<ver>.qcow2`; bump config `tier="desktop"`, `vcpus>=4`, `memory_mb>=3072` | **Untouched (`/home/ntsc` 100% preserved)** | `Stopped` |
+| **Upgrade Base → Desktop (`ResetMode::UpgradeDesktop`)** | `Stopped` / `Error` (after `desktop` layer verified) | Delete & recreate `32G` overlay backed by `debian13-desktop-<ver>.qcow2`; bump config `tier="desktop"`, `vcpus>=4`, `memory_mb>=3072` | **Untouched (`/home/tinsley` 100% preserved)** | `Stopped` |
 | **Dirty Boot Recovery** | `Stopped` / `Error` -> `Starting` | `qemu-img check -r leaks system.qcow2` | `qemu-img check -r leaks home.qcow2` | `Starting` |
 
 ### 5.3 Process Safety & Graceful Shutdown (plan.md §5.3 & §7.3)
 
-1. **Job Object Guard**: Every `qemu-system-x86_64.exe` child process MUST be bound immediately after spawn to `ntscvm_core::job_object::JobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), guaranteeing kernel-enforced cleanup if the host UI/CLI crashes or is killed.
+1. **Job Object Guard**: Every `qemu-system-x86_64.exe` child process MUST be bound immediately after spawn to `tinsley_core::job_object::JobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), guaranteeing kernel-enforced cleanup if the host UI/CLI crashes or is killed.
 2. **Graceful ACPI Powerdown**:
    - `Running` → `Stopping`: Send QMP `{"execute": "system_powerdown"}` and await process exit up to **25 seconds**.
    - Fallback after 25s: Send QMP `{"execute": "quit"}` (await up to 3s), then `JobObject::terminate` if still alive → `Stopped`.
@@ -467,7 +467,7 @@ Mutable Runtime VirtIO Disks (<STORAGE_ROOT>\vm\):
 - `cmd_doctor() -> DoctorReport`
 - `cmd_get_snapshot() -> AppSnapshot`
 - `cmd_probe_mirrors(tier: ImageTier) -> Vec<MirrorProbe>`
-- `cmd_download_image(tier: ImageTier) -> { sha256: String }` *(emits `"ntscvm://download-progress"` `DownloadProgress` events)*
+- `cmd_download_image(tier: ImageTier) -> { sha256: String }` *(emits `"tinsley://download-progress"` `DownloadProgress` events)*
 - `cmd_import_image(tier: ImageTier, file_path: String) -> { sha256: String }`
 - `cmd_vm_start() -> RuntimeState`
 - `cmd_vm_stop() -> RuntimeState`
@@ -500,19 +500,19 @@ Mutable Runtime VirtIO Disks (<STORAGE_ROOT>\vm\):
 
 ### 7.1 Read-Only Install Directory vs Mutable User Data Separation (NSIS & MSIX `WindowsApps`)
 
-Both the Tauri per-user **NSIS installer** (`%LOCALAPPDATA%\Programs\NtscVM-Cage\`) and the **MSIX / Microsoft Store package** (`C:\Program Files\WindowsApps\<PackageFullName>\`) MUST treat the application installation directory as **100% immutable and read-only** at runtime:
+Both the Tauri per-user **NSIS installer** (`%LOCALAPPDATA%\Programs\Tinsley-VM\`) and the **MSIX / Microsoft Store package** (`C:\Program Files\WindowsApps\<PackageFullName>\`) MUST treat the application installation directory as **100% immutable and read-only** at runtime:
 
 1. **Zero VFS Virtualization & Zero Writes to `<exe_dir>`**:
-   - In MSIX packages, `AppxManifest.xml` declares `<desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>` and `<desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>` so `%USERPROFILE%\.ntscvm-cage\` (and any custom `D:\` / `E:\` `storage_dir`) writes directly to the real NTFS filesystem with zero MSIX container copy-on-write overhead on 32 GiB `.qcow2` sparse virtual disks.
-   - Neither `ntscvm-core`, `ntscvm-cli`, nor `NtscVM-Cage.exe` may ever create temporary files, logs, locks, PID files, or downloads inside `<exe_dir>`. All mutable state lives strictly in `AppPaths::data_dir()` (`%USERPROFILE%\.ntscvm-cage\`) and `AppPaths::storage_root()`.
+   - In MSIX packages, `AppxManifest.xml` declares `<desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>` and `<desktop6:RegistryWriteVirtualization>disabled</desktop6:RegistryWriteVirtualization>` so `%USERPROFILE%\.tinsley-vm\` (and any custom `D:\` / `E:\` `storage_dir`) writes directly to the real NTFS filesystem with zero MSIX container copy-on-write overhead on 32 GiB `.qcow2` sparse virtual disks.
+   - Neither `tinsley-core`, `tinsley-cli`, nor `Tinsley-VM.exe` may ever create temporary files, logs, locks, PID files, or downloads inside `<exe_dir>`. All mutable state lives strictly in `AppPaths::data_dir()` (`%USERPROFILE%\.tinsley-vm\`) and `AppPaths::storage_root()`.
 2. **Bundled QEMU Runtime Discovery Order (`AppPaths::find_qemu_runtime_dir`)**:
-   1. `NTSCVM_RUNTIME_DIR` environment variable (`<dir>\qemu` or `<dir>`)
+   1. `TINSLEY_RUNTIME_DIR` environment variable (`<dir>\qemu` or `<dir>`)
    2. `<exe_dir>\runtime\qemu\` (MSIX flat layout & Tauri `bundle.resources` `"../../runtime/qemu/": "runtime/qemu/"`)
    3. `<exe_dir>\resources\runtime\qemu\` (nested resource layout fallback)
    4. Ancestors of `<exe_dir>` containing `runtime\qemu\` (development `target\{debug,release}` runs)
    5. `<cwd>\runtime\qemu\`
 3. **Image Manifest Discovery Order (`find_images_manifest`)**:
-   1. `NTSCVM_IMAGES_MANIFEST` environment variable
+   1. `TINSLEY_IMAGES_MANIFEST` environment variable
    2. `<data_dir>\images-manifest.json` (allows hot manifest updates without modifying read-only `WindowsApps`)
    3. `<exe_dir>\images-manifest.json` (MSIX & NSIS root resource)
    4. `<exe_dir>\resources\images-manifest.json` (Tauri resource subfolder fallback)
@@ -522,8 +522,8 @@ Both the Tauri per-user **NSIS installer** (`%LOCALAPPDATA%\Programs\NtscVM-Cage
 ### 7.2 Layered NoCloud `cloud-init` vs Runtime `fw_cfg` Systemd Isolation
 
 To keep `cloud-init` one-time provisioning deterministic across all 5 v0.1.2 Linux presets (`debian13`, `ubuntu2404`, `centos_stream9`, `fedora42`, `kali`) while avoiding boot-time race conditions with `fw_cfg` metadata injection:
-1. Initial image creation binds the ephemeral local HTTP seed server (`ntscvm_core::provisioner::spawn_nocloud_seed_server`) via `-smbios type=1,serial=ds=nocloud;s=http://10.0.2.2:<port>/`, running a one-shot provisioning script (`runcmd`) that installs `ntscvm-agent`, configures user `ntsc` (`sudo`), expands ext4/XFS/Btrfs root filesystems, configures SELinux (`restorecon -RF` on Fedora/CentOS), and installs selected toolkits.
-2. Subsequent runtime starts pass dynamic secrets (`agent_token`, `vnc_password`, `rdp_password`), SSH public keys (host `%USERPROFILE%\.ssh\id_*.pub` + custom keys), mirror/proxy settings, and forward metadata over QEMU `fw_cfg` (`opt/ntscvm/config.json`).
+1. Initial image creation binds the ephemeral local HTTP seed server (`tinsley_core::provisioner::spawn_nocloud_seed_server`) via `-smbios type=1,serial=ds=nocloud;s=http://10.0.2.2:<port>/`, running a one-shot provisioning script (`runcmd`) that installs `tinsley-agent`, configures user `tinsley` (`sudo`), expands ext4/XFS/Btrfs root filesystems, configures SELinux (`restorecon -RF` on Fedora/CentOS), and installs selected toolkits.
+2. Subsequent runtime starts pass dynamic secrets (`agent_token`, `vnc_password`, `rdp_password`), SSH public keys (host `%USERPROFILE%\.ssh\id_*.pub` + custom keys), mirror/proxy settings, and forward metadata over QEMU `fw_cfg` (`opt/tinsley/config.json`).
 
 ---
 
@@ -536,7 +536,7 @@ To keep `cloud-init` one-time provisioning deterministic across all 5 v0.1.2 Lin
 ### 8.2 Multi-Instance Storage & `install_drive` Check
 - Instances live under `<storage_dir>/vm/<instance_id>/` (`system.qcow2`, `home.qcow2`, `runtime.json`, `secrets.json`, `ssh/`, `logs/`), preserving `<storage_dir>/vm/` for legacy `"default"` instances when legacy disk files already exist.
 - Only one VM runs at a time; `switch_instance` requires the active VM to be stopped.
-- `ntscvm_core::doctor::inspect_install_drive` checks whether the application executable runs on Windows `%SystemDrive%` (`C:`) and warns with NTFS ACL / WHPX / Defender consequences and storage migration guidance if run from another drive.
+- `tinsley_core::doctor::inspect_install_drive` checks whether the application executable runs on Windows `%SystemDrive%` (`C:`) and warns with NTFS ACL / WHPX / Defender consequences and storage migration guidance if run from another drive.
 
 ### 8.3 Guest Package Catalog & Live Installation
 - `GET /v1/packages/catalog`: inspects cross-distro toolkits (`net_core`, `packet_sec`, `web_lab`, `dev_build`, `desktop`) via `dpkg-query` / `rpm -q` and returns `distro`, `pkg_manager` (`apt` / `dnf`), and per-toolkit missing packages.
@@ -544,25 +544,25 @@ To keep `cloud-init` one-time provisioning deterministic across all 5 v0.1.2 Lin
 
 ### 8.4 Desktop & SSH Security Hardening
 - Windows private key files (`vm/<id>/ssh/id_ed25519`) receive strict NTFS owner-only ACLs (`icacls /inheritance:r /grant:r %USERNAME%:F`).
-- Desktop sessions use per-instance randomized `vnc_password` and `rdp_password` from `secrets.json` delivered via `fw_cfg` (no hardcoded `ntsc` passwords or unauthenticated VNC when passwords are present).
+- Desktop sessions use per-instance randomized `vnc_password` and `rdp_password` from `secrets.json` delivered via `fw_cfg` (no hardcoded `tinsley` passwords or unauthenticated VNC when passwords are present).
 
 Because `debian13-desktop-<ver>.qcow2` is built as an incremental qcow2 overlay on top of `debian13-base-<ver>.qcow2` (`cargo xtask build-guest --variant desktop`), `base` image finalization **MUST NOT** permanently disable `cloud-init` via `/etc/cloud/cloud-init.disabled` or `systemctl disable cloud-init*` (which would prevent the `desktop` build pass from executing its NoCloud `user-data`).
 
-Instead, build-time vs runtime boot isolation is governed deterministically by the presence of the QEMU `-fw_cfg` runtime object (`/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw`):
+Instead, build-time vs runtime boot isolation is governed deterministically by the presence of the QEMU `-fw_cfg` runtime object (`/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw`):
 
-| Boot Scenario | `-fw_cfg name=opt/ntscvm/runtime,...` | `/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw` | `cloud-init*.service` (`ConditionPathExists=!.../raw`) | `ntscvm-agent.service` (`ConditionPathExists=.../raw`) |
+| Boot Scenario | `-fw_cfg name=opt/tinsley/runtime,...` | `/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw` | `cloud-init*.service` (`ConditionPathExists=!.../raw`) | `tinsley-agent.service` (`ConditionPathExists=.../raw`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **`xtask build-guest --variant base`** | Not passed (uses `-smbios type=1,serial=ds=nocloud;s=http://10.0.2.2:<port>/`) | **Absent** | **Runs** (provisions base packages, agent, systemd drop-ins, `cloud-init clean --logs`) | **Skipped** (prevents `apt` / `/dev/vdb` race during image build) |
 | **`xtask build-guest --variant desktop`** | Not passed (uses NoCloud SMBIOS HTTP seed on top of `base`) | **Absent** | **Runs** (installs XFCE4, TigerVNC, noVNC, xrdp, Wireshark `dumpcap` caps, Firefox ESR, `cloud-init clean --logs`) | **Skipped** |
-| **Normal User VM Boot (`ntscvm-core`)** | Passed (`file=<STORAGE_ROOT>\vm\fw_cfg.json`) | **Present** | **Skipped in 0 ms** by systemd unit condition check | **Runs** (reads `fw_cfg`, mounts `home.qcow2`, provisions SSH key, serves `:7700`) |
+| **Normal User VM Boot (`tinsley-core`)** | Passed (`file=<STORAGE_ROOT>\vm\fw_cfg.json`) | **Present** | **Skipped in 0 ms** by systemd unit condition check | **Runs** (reads `fw_cfg`, mounts `home.qcow2`, provisions SSH key, serves `:7700`) |
 
 Required systemd unit conditions inside the guest image:
-- `/etc/systemd/system/{cloud-init-local,cloud-init,cloud-config,cloud-final}.service.d/ntscvm.conf`:
+- `/etc/systemd/system/{cloud-init-local,cloud-init,cloud-config,cloud-final}.service.d/tinsley.conf`:
   ```ini
   [Unit]
-  ConditionPathExists=!/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw
+  ConditionPathExists=!/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw
   ```
-- `/etc/systemd/system/ntscvm-agent.service` (under `[Unit]`):
+- `/etc/systemd/system/tinsley-agent.service` (under `[Unit]`):
   ```ini
-  ConditionPathExists=/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw
+  ConditionPathExists=/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw
   ```

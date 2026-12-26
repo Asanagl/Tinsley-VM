@@ -5,7 +5,7 @@ import { enUS } from './en-US';
 
 function safeGetLang(): string | null {
   try {
-    return typeof window !== 'undefined' ? window.localStorage.getItem('ntscvm_lang') : null;
+    return typeof window !== 'undefined' ? window.localStorage.getItem('tinsley_lang') : null;
   } catch {
     return null;
   }
@@ -29,7 +29,7 @@ export function setAppLanguage(lang: 'zh-CN' | 'en-US') {
   i18n.changeLanguage(lang);
   try {
     if (typeof window !== 'undefined') {
-      window.localStorage.setItem('ntscvm_lang', lang);
+      window.localStorage.setItem('tinsley_lang', lang);
     }
   } catch {
     // ignore storage restriction

@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ntscvm-agent"
+name = "tinsley-agent"
 version = "0.3.0"
-description = "Guest Linux control plane agent for NtscVM-Cage"
+description = "Guest Linux control plane agent for Tinsley-VM"
 requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.9,<4.0",
@@ -18,7 +18,7 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["ntscvm_agent*"]
+include = ["tinsley_agent*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -26,5 +26,5 @@ Closes #
 ## 安全与审查自查 (`docs/CODE_REVIEW_GUIDELINES.md`)
 - [ ] 本地 HTTP/WS 客户端均禁用系统代理（`.no_proxy()`）
 - [ ] 非 loopback 端口暴露与重置类破坏性操作已做严格校验与用户二次确认
-- [ ] Guest 执行、终端与上传文件均遵循最小权限（`ntsc` 用户，无越权 `root` GUI）
+- [ ] Guest 执行、终端与上传文件均遵循最小权限（`tinsley` 用户，无越权 `root` GUI）
 - [ ] 兼容只读安装目录（NSIS / MSIX `WindowsApps`）与便携模式
