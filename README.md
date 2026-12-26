@@ -2,7 +2,7 @@
 
 Windows x64 本地多发行版 Linux 网络与安全实验虚拟机（Tauri v2 · Rust · QEMU 11.1/WHPX · `libslirp` · Python Guest Agent）。
 
-> **Pre-release**：当前发布为 **`v0.3.0-beta.1`**，未经完整最终审计，仅供预览与测试；正式版 `v0.3.0` 将在完整审计通过后放出。
+> **Pre-release**：当前预发布版本为 **`v0.3.0-beta.1`**；正式版 `v0.3.0` 已完成发布前代码与安全审计，正等待接入 SignPath Foundation 开源代码签名证书后发布。
 
 ---
 
@@ -135,6 +135,29 @@ cargo xtask package-portable --version 0.3.0
 cargo xtask package-msix --version 0.3.0.0 --self-sign-dev
 cargo xtask package-qemu-runtime
 ```
+
+---
+
+## Code Signing Policy / 代码签名政策
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+本项目的免费 Windows 代码签名服务由 [SignPath.io](https://signpath.io/) 提供，代码签名证书由 [SignPath Foundation](https://signpath.org/) 签发。
+
+### Team Roles / 团队角色
+
+- **Committers & Reviewers / 提交者与审查者**：[`@Asanagl`](https://github.com/Asanagl)（及经批准的 PR 维护者）。所有代码与发布配置变更均通过 Issue → Pull Request → GitHub Actions CI → 独立审计流程合入 `main`。
+- **Approvers / 签名审批者**：[`@Asanagl`](https://github.com/Asanagl)。所有 GitHub 账户与 SignPath 审批账户均强制启用双重认证（2FA）。
+
+### Signing Scope / 签名范围
+
+- 仅对本仓库源代码经 GitHub Actions（`.github/workflows/release.yml`）直接构建的原创产物签名：`tinsley-vm.exe`、`tinsley.exe`、`Tinsley-VM_<ver>_x64-setup.exe` 以及（配置后）`.msix`。
+- 第三方上游二进制（如内置 QEMU 运行时）**不会**提交至 SignPath 签名。
+
+### Privacy & Uninstall Policy / 隐私与卸载说明
+
+- **隐私**：零遥测、零后台统计、零广告或隐蔽联网行为；所有网络请求仅在用户主动操作或开启设置时触发（下载 Linux 官方云镜像、虚拟机内 APT/DNF 包管理、以及向 GitHub Releases 检查更新）。
+- **卸载**：提供标准每用户 NSIS 卸载程序，已注册至 Windows「设置 → 应用 → 已安装的应用」，卸载时不会静默残留后台服务。
 
 ---
 
