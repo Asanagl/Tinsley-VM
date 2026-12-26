@@ -58,10 +58,10 @@ enum Commands {
     /// Stage and package Tinsley-VM as an MSIX app package using Windows SDK makeappx.exe
     PackageMsix {
         /// MSIX Package Identity Name
-        #[arg(long, default_value = "NtscVM.Cage")]
+        #[arg(long, default_value = "Asanagl.TinsleyVM")]
         identity_name: String,
-        /// MSIX Publisher DN (e.g. "CN=NtscVM-Dev")
-        #[arg(long, default_value = "CN=NtscVM-Dev")]
+        /// MSIX Publisher DN (e.g. "CN=Tinsley-VM-Dev")
+        #[arg(long, default_value = "CN=Tinsley-VM-Dev")]
         publisher: String,
         /// Display name shown in Start Menu / Store
         #[arg(long, default_value = "Tinsley-VM")]
@@ -689,7 +689,7 @@ fn cmd_build_guest(
     }
 
     let meta_data = format!(
-        "instance-id: ntscvm-build-{}-{}\nlocal-hostname: ntscvm-build\n",
+        "instance-id: tinsley-build-{}-{}\nlocal-hostname: tinsley-build\n",
         variant.as_str(),
         version
     );
@@ -978,7 +978,7 @@ fn run_nocloud_build(
     let status = Command::new(qemu_bin)
         .args([
             "-name",
-            "ntscvm-build-guest",
+            "tinsley-build-guest",
             "-machine",
             "q35",
             "-accel",
@@ -1208,9 +1208,7 @@ fn cmd_package_msix(
         .join("release");
     let gui_src = [
         tauri_release.join("Tinsley-VM.exe"),
-        tauri_release.join("NtscVM-Cage.exe"),
-        tauri_release.join("ntscvm-cage-tauri.exe"),
-        tauri_release.join("ntscvm-cage.exe"),
+        tauri_release.join("tinsley-vm.exe"),
     ]
     .into_iter()
     .find(|p| p.is_file())
@@ -1223,14 +1221,14 @@ fn cmd_package_msix(
     fs::copy(&gui_src, staging.join("Tinsley-VM.exe"))?;
 
     // 2. CLI executable
-    let cli_src = root.join("target").join("release").join("ntscvm.exe");
+    let cli_src = root.join("target").join("release").join("tinsley.exe");
     if !cli_src.is_file() {
         bail!(
-            "Release CLI exe not found at {} (run `cargo build --release -p ntscvm-cli`)",
+            "Release CLI exe not found at {} (run `cargo build --release -p tinsley-cli`)",
             cli_src.display()
         );
     }
-    fs::copy(&cli_src, staging.join("ntscvm.exe"))?;
+    fs::copy(&cli_src, staging.join("tinsley.exe"))?;
 
     // 3. Verify & stage QEMU runtime + manifests
     let qemu_src = root.join("runtime").join("qemu");
@@ -1320,16 +1318,16 @@ fn cmd_package_msix(
             args.push("/sha1".into());
             args.push(sha1.to_string());
         } else if self_sign_dev {
-            let cer_out = out_dir.join("ntscvm-dev.cer");
+            let cer_out = out_dir.join("tinsley-dev.cer");
             const PS_SCRIPT: &str = "\
-                $pub = $env:NTSCVM_CERT_PUB; $cer = $env:NTSCVM_CERT_OUT; \
+                $pub = $env:TINSLEY_CERT_PUB; $cer = $env:TINSLEY_CERT_OUT; \
                 $c = Get-ChildItem 'Cert:\\CurrentUser\\My' | Where-Object { $_.Subject -eq $pub -and $_.FriendlyName -eq 'Tinsley-VM Dev' } | Select-Object -First 1; \
                 if (-not $c) { $c = New-SelfSignedCertificate -Type Custom -Subject $pub -KeyUsage DigitalSignature -FriendlyName 'Tinsley-VM Dev' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}') }; \
                 Export-Certificate -Cert $c -FilePath $cer -Force | Out-Null; \
                 $c.Thumbprint";
             let ps_out = Command::new("powershell")
-                .env("NTSCVM_CERT_PUB", publisher)
-                .env("NTSCVM_CERT_OUT", &cer_out)
+                .env("TINSLEY_CERT_PUB", publisher)
+                .env("TINSLEY_CERT_OUT", &cer_out)
                 .args(["-NoProfile", "-Command", PS_SCRIPT])
                 .output()?;
             if !ps_out.status.success() {
@@ -1373,9 +1371,7 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
         .join("release");
     let gui_src = [
         tauri_release.join("Tinsley-VM.exe"),
-        tauri_release.join("NtscVM-Cage.exe"),
-        tauri_release.join("ntscvm-cage-tauri.exe"),
-        tauri_release.join("ntscvm-cage.exe"),
+        tauri_release.join("tinsley-vm.exe"),
     ]
     .into_iter()
     .find(|p| p.is_file())
@@ -1387,14 +1383,14 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
     })?;
     fs::copy(&gui_src, staging.join("Tinsley-VM.exe"))?;
 
-    let cli_src = root.join("target").join("release").join("ntscvm.exe");
+    let cli_src = root.join("target").join("release").join("tinsley.exe");
     if !cli_src.is_file() {
         bail!(
-            "Release CLI exe not found at {} (run `cargo build --release -p ntscvm-cli`)",
+            "Release CLI exe not found at {} (run `cargo build --release -p tinsley-cli`)",
             cli_src.display()
         );
     }
-    fs::copy(&cli_src, staging.join("ntscvm.exe"))?;
+    fs::copy(&cli_src, staging.join("tinsley.exe"))?;
 
     let qemu_src = root.join("runtime").join("qemu");
     if !qemu_src.is_dir() {
@@ -1420,7 +1416,7 @@ fn cmd_package_portable(root: &Path, version: &str) -> Result<()> {
         fs::copy(&src, staging.join(file))?;
     }
 
-    let launcher = "@echo off\r\nsetlocal\r\nset \"NTSCVM_DATA_DIR=%~dp0data\"\r\nif not exist \"%NTSCVM_DATA_DIR%\" mkdir \"%NTSCVM_DATA_DIR%\"\r\nstart \"\" \"%~dp0Tinsley-VM.exe\" %*\r\n";
+    let launcher = "@echo off\r\nsetlocal\r\nset \"TINSLEY_DATA_DIR=%~dp0data\"\r\nif not exist \"%TINSLEY_DATA_DIR%\" mkdir \"%TINSLEY_DATA_DIR%\"\r\nstart \"\" \"%~dp0Tinsley-VM.exe\" %*\r\n";
     fs::write(staging.join("Launch-Portable-LocalData.cmd"), launcher)?;
 
     let zip_path = root

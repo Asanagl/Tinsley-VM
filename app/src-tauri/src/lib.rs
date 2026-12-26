@@ -6,26 +6,32 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use chrono::DateTime;
-use ntscvm_core::arch::VmEventKind;
-use ntscvm_core::diagnose::{detect_local_host_proxy, launch_elevated_whpx_enable};
-use ntscvm_core::doctor::inspect_install_drive;
-use ntscvm_core::downloader::{
+use serde::{Deserialize, Serialize};
+use tauri::image::Image;
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
+use tauri_plugin_updater::UpdaterExt;
+use tinsley_core::arch::VmEventKind;
+use tinsley_core::diagnose::{detect_local_host_proxy, launch_elevated_whpx_enable};
+use tinsley_core::doctor::inspect_install_drive;
+use tinsley_core::downloader::{
     ImageManifest, find_images_manifest, probe_entry_mirrors_with_proxy,
 };
-use ntscvm_core::manager::CreateInstanceRequest;
-use ntscvm_core::paths::{
+use tinsley_core::manager::CreateInstanceRequest;
+use tinsley_core::paths::{
     sanitize_download_filename, shell_open_folder, shell_open_url, validate_localhost_url,
     windows_system_binary,
 };
-use ntscvm_core::secrets::{
+use tinsley_core::secrets::{
     discover_host_ssh_public_keys, get_or_create_instance_root_password, is_valid_ssh_public_key,
     load_or_create_secrets,
 };
-use ntscvm_core::updater::{
+use tinsley_core::updater::{
     GithubUpdateInfo, check_github_release_update, cleanup_stale_update_files,
     download_and_verify_github_installer, is_allowed_github_release_page_url,
 };
-use ntscvm_core::{
+use tinsley_core::{
     AgentTransport, AppSnapshot, AptMirrorRequest, CacheCleanResult, CaptureStartRequest,
     DesktopMode, DistroId, DoctorReport, ExecRequest, FailureDiagnosis, HostMetricsSampler,
     HostProxyDetection, ImageTier, InstallDriveInfo, MirrorProbe, NetworkMode,
@@ -34,15 +40,9 @@ use ntscvm_core::{
     ToolkitId, VmConfig, VmInstance, VmLifecycle, VmManager, VmNetworkConfig, VmState,
     derive_subnet_gateway_dns, is_custom_desktop_package,
 };
-use serde::{Deserialize, Serialize};
-use tauri::image::Image;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
-use tauri_plugin_updater::UpdaterExt;
 
 const RELEASES_URL: &str = "https://github.com/Asanagl/Tinsley-VM/releases";
-const TRAY_ID: &str = "ntscvm-tray";
+const TRAY_ID: &str = "tinsley-tray";
 const SNAPSHOT_THROTTLE_MS: u64 = 250;
 const IDLE_RECLAIM_DELAY_SECS: u64 = 60;
 
@@ -227,7 +227,7 @@ pub struct UpdateInstallResult {
 }
 
 fn updater_pubkey_configured(app: &AppHandle) -> bool {
-    if option_env!("NTSCVM_UPDATER_PUBKEY")
+    if option_env!("TINSLEY_UPDATER_PUBKEY")
         .map(str::trim)
         .is_some_and(|s| !s.is_empty())
     {
@@ -255,7 +255,7 @@ fn active_guest_username(state: &AppState) -> String {
             return inst.effective_guest_username().to_string();
         }
     }
-    "ntsc".to_string()
+    "tinsley".to_string()
 }
 
 fn normalize_guest_rel_path(path: &str, username: &str) -> String {
@@ -414,7 +414,7 @@ fn show_main_window(app: &AppHandle) {
         if let Ok(snap) = build_snapshot(&st).await {
             refresh_tray_menu(&app_clone, &snap.config.language, snap.runtime.state);
             if st.window_visible.load(Ordering::SeqCst) {
-                let _ = app_clone.emit("ntscvm://snapshot", &snap);
+                let _ = app_clone.emit("tinsley://snapshot", &snap);
             }
         }
     });
@@ -462,7 +462,7 @@ fn hide_main_window(app: &AppHandle) {
             st.idle_reclaim_requested.store(true, Ordering::SeqCst);
             if let Err(err) = mgr.set_idle_reclaim(true).await {
                 st.idle_reclaim_requested.store(false, Ordering::SeqCst);
-                eprintln!("ntscvm tray idle_reclaim(true) failed: {err}");
+                eprintln!("tinsley tray idle_reclaim(true) failed: {err}");
             }
         }
     });
@@ -522,7 +522,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), String> {
                             Ok(())
                         };
                         if let Err(err) = action_res {
-                            eprintln!("ntscvm tray vm_toggle failed: {err}");
+                            eprintln!("tinsley tray vm_toggle failed: {err}");
                             show_main_window(&handle);
                         }
                     }
@@ -620,7 +620,7 @@ fn spawn_snapshot_forwarder(app: AppHandle) {
                                 refresh_tray_menu(&app, &snap.config.language, snap.runtime.state);
                             }
                             if st.window_visible.load(Ordering::SeqCst) {
-                                let _ = app.emit("ntscvm://snapshot", &snap);
+                                let _ = app.emit("tinsley://snapshot", &snap);
                             }
                         }
                     } else if runtime_dirty {
@@ -690,7 +690,7 @@ async fn cmd_download_image(
             if let Some(ref sha) = progress.sha256 {
                 final_sha = sha.clone();
             }
-            let _ = app_clone.emit("ntscvm://download-progress", &progress);
+            let _ = app_clone.emit("tinsley://download-progress", &progress);
         })
         .await
         .map_err(err_str)?;
@@ -880,7 +880,7 @@ async fn cmd_upgrade_to_desktop(
         state
             .manager
             .fetch_image(ImageTier::Desktop, None, |progress| {
-                let _ = app_clone.emit("ntscvm://download-progress", &progress);
+                let _ = app_clone.emit("tinsley://download-progress", &progress);
             })
             .await
             .map_err(err_str)?;
@@ -966,19 +966,19 @@ async fn cmd_open_external_ssh(state: State<'_, AppState>) -> Result<String, Str
     let cfg_str = ssh_cfg.to_string_lossy().into_owned();
 
     if Command::new("wt.exe")
-        .args(["ssh", "-F", &cfg_str, "ntscvm"])
+        .args(["ssh", "-F", &cfg_str, "tinsley"])
         .spawn()
         .is_ok()
     {
-        return Ok(format!("wt.exe ssh -F \"{cfg_str}\" ntscvm"));
+        return Ok(format!("wt.exe ssh -F \"{cfg_str}\" tinsley"));
     }
 
     // Spawn conhost.exe directly with argv (no cmd.exe shell parsing or metacharacter injection).
     Command::new("conhost.exe")
-        .args(["ssh.exe", "-F", &cfg_str, "ntscvm"])
+        .args(["ssh.exe", "-F", &cfg_str, "tinsley"])
         .spawn()
         .map_err(|e| format!("failed to launch external SSH terminal: {e}"))?;
-    Ok(format!("conhost.exe ssh.exe -F \"{cfg_str}\" ntscvm"))
+    Ok(format!("conhost.exe ssh.exe -F \"{cfg_str}\" tinsley"))
 }
 
 #[tauri::command]
@@ -1356,7 +1356,7 @@ async fn cmd_export_diagnostics(state: State<'_, AppState>) -> Result<Diagnostic
         .unwrap_or(0);
     let dest = paths
         .logs_dir()
-        .join(format!("ntscvm-diagnostics-{ts}.zip"));
+        .join(format!("tinsley-diagnostics-{ts}.zip"));
     let mgr = Arc::clone(&state.manager);
     let zip_path = tokio::task::spawn_blocking(move || mgr.export_diagnostics(&dest))
         .await
@@ -1405,10 +1405,10 @@ async fn cmd_create_instance(
                 custom_packages: custom_packages.unwrap_or_default(),
             },
             |progress| {
-                let _ = app_progress.emit("ntscvm://download-progress", &progress);
+                let _ = app_progress.emit("tinsley://download-progress", &progress);
             },
             |chunk| {
-                let _ = app_logs.emit("ntscvm://provision-log", &chunk);
+                let _ = app_logs.emit("tinsley://provision-log", &chunk);
             },
         )
         .await
@@ -1790,7 +1790,7 @@ async fn cmd_install_update(
                 move |chunk_len, content_len| {
                     downloaded = downloaded.saturating_add(chunk_len as u64);
                     let _ = app_dl.emit(
-                        "ntscvm://update-progress",
+                        "tinsley://update-progress",
                         &UpdateProgressEvent {
                             phase: "downloading".into(),
                             downloaded_bytes: downloaded,
@@ -1800,7 +1800,7 @@ async fn cmd_install_update(
                 },
                 move || {
                     let _ = app_verify.emit(
-                        "ntscvm://update-progress",
+                        "tinsley://update-progress",
                         &UpdateProgressEvent {
                             phase: "verifying".into(),
                             downloaded_bytes: 0,
@@ -1813,7 +1813,7 @@ async fn cmd_install_update(
             .map_err(err_str)?;
 
         let _ = app.emit(
-            "ntscvm://update-progress",
+            "tinsley://update-progress",
             &UpdateProgressEvent {
                 phase: "stopping_vms".into(),
                 downloaded_bytes: bytes.len() as u64,
@@ -1823,7 +1823,7 @@ async fn cmd_install_update(
         state.manager.stop_all().await;
 
         let _ = app.emit(
-            "ntscvm://update-progress",
+            "tinsley://update-progress",
             &UpdateProgressEvent {
                 phase: "installing".into(),
                 downloaded_bytes: bytes.len() as u64,
@@ -1875,7 +1875,7 @@ async fn cmd_install_update(
         proxy_port,
         move |phase, dl, total| {
             let _ = app_progress.emit(
-                "ntscvm://update-progress",
+                "tinsley://update-progress",
                 &UpdateProgressEvent {
                     phase: phase.to_string(),
                     downloaded_bytes: dl,
@@ -1888,7 +1888,7 @@ async fn cmd_install_update(
     .map_err(err_str)?;
 
     let _ = app.emit(
-        "ntscvm://update-progress",
+        "tinsley://update-progress",
         &UpdateProgressEvent {
             phase: "stopping_vms".into(),
             downloaded_bytes: downloaded.size_bytes,
@@ -1898,7 +1898,7 @@ async fn cmd_install_update(
     state.manager.stop_all().await;
 
     let _ = app.emit(
-        "ntscvm://update-progress",
+        "tinsley://update-progress",
         &UpdateProgressEvent {
             phase: "installing".into(),
             downloaded_bytes: downloaded.size_bytes,
@@ -1964,7 +1964,7 @@ async fn cmd_get_desktop_credentials(
         .or_else(|| cfg.instances.first())
     {
         Some(inst) => (inst.id.clone(), inst.effective_guest_username().to_string()),
-        None => ("default".to_string(), "ntsc".to_string()),
+        None => ("default".to_string(), "tinsley".to_string()),
     };
     let store = load_or_create_secrets(&paths).map_err(err_str)?;
     let root_password = get_or_create_instance_root_password(&paths, &inst_id).map_err(err_str)?;
@@ -2150,13 +2150,13 @@ async fn cmd_pick_file(
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
         Add-Type -AssemblyName System.Windows.Forms; \
         $d = New-Object System.Windows.Forms.OpenFileDialog; \
-        $d.Title = $env:NTSCVM_DLG_TITLE; \
-        $d.Filter = $env:NTSCVM_DLG_FILTER; \
+        $d.Title = $env:TINSLEY_DLG_TITLE; \
+        $d.Filter = $env:TINSLEY_DLG_FILTER; \
         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
     tokio::task::spawn_blocking(move || {
         run_powershell_dialog(
             SCRIPT,
-            &[("NTSCVM_DLG_TITLE", &t), ("NTSCVM_DLG_FILTER", &f)],
+            &[("TINSLEY_DLG_TITLE", &t), ("TINSLEY_DLG_FILTER", &f)],
         )
     })
     .await
@@ -2170,9 +2170,9 @@ async fn cmd_pick_folder(title: Option<String>) -> Result<Option<String>, String
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
         Add-Type -AssemblyName System.Windows.Forms; \
         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-        $d.Description = $env:NTSCVM_DLG_TITLE; \
+        $d.Description = $env:TINSLEY_DLG_TITLE; \
         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.SelectedPath }";
-    tokio::task::spawn_blocking(move || run_powershell_dialog(SCRIPT, &[("NTSCVM_DLG_TITLE", &t)]))
+    tokio::task::spawn_blocking(move || run_powershell_dialog(SCRIPT, &[("TINSLEY_DLG_TITLE", &t)]))
         .await
         .map_err(err_str)?
 }
@@ -2183,11 +2183,11 @@ async fn cmd_save_file(default_name: String) -> Result<Option<String>, String> {
         [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
         Add-Type -AssemblyName System.Windows.Forms; \
         $d = New-Object System.Windows.Forms.SaveFileDialog; \
-        $d.FileName = $env:NTSCVM_DLG_FILENAME; \
+        $d.FileName = $env:TINSLEY_DLG_FILENAME; \
         $d.Filter = 'All Files (*.*)|*.*'; \
         if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $d.FileName }";
     tokio::task::spawn_blocking(move || {
-        run_powershell_dialog(SCRIPT, &[("NTSCVM_DLG_FILENAME", &default_name)])
+        run_powershell_dialog(SCRIPT, &[("TINSLEY_DLG_FILENAME", &default_name)])
     })
     .await
     .map_err(err_str)?
@@ -2210,7 +2210,7 @@ pub fn run() {
         Arc::new(VmManager::discover().expect("failed to initialize Tinsley-VM VmManager"));
 
     let mut updater_plugin = tauri_plugin_updater::Builder::new();
-    if let Some(pubkey) = option_env!("NTSCVM_UPDATER_PUBKEY")
+    if let Some(pubkey) = option_env!("TINSLEY_UPDATER_PUBKEY")
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {

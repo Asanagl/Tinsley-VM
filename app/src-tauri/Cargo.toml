@@ -1,20 +1,20 @@
 [workspace]
 
 [package]
-name = "ntscvm-cage-tauri"
+name = "tinsley-vm"
 version = "0.3.0"
 edition = "2024"
 description = "Tinsley-VM Tauri v2 Desktop Shell"
 
 [lib]
-name = "ntscvm_cage_tauri_lib"
+name = "tinsley_vm_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-ntscvm-core = { path = "../../crates/ntscvm-core" }
+tinsley-core = { path = "../../crates/tinsley-core" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"

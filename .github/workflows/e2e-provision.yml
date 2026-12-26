@@ -72,23 +72,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build ntscvm CLI
-        run: cargo build --release -p ntscvm-cli
+      - name: Build tinsley CLI
+        run: cargo build --release -p tinsley-cli
 
       - name: Run host doctor & KVM preflight
         env:
-          NTSCVM_DATA_DIR: ${{ runner.temp }}/ntscvm-e2e-${{ matrix.distro }}
+          TINSLEY_DATA_DIR: ${{ runner.temp }}/tinsley-e2e-${{ matrix.distro }}
         run: |
-          ./target/release/ntscvm doctor --json | tee doctor.json
+          ./target/release/tinsley doctor --json | tee doctor.json
           jq -e '.passed == true' doctor.json
 
       - name: Provision ${{ matrix.distro }} via NoCloud & verify guest agent
         id: provision
         env:
-          NTSCVM_DATA_DIR: ${{ runner.temp }}/ntscvm-e2e-${{ matrix.distro }}
+          TINSLEY_DATA_DIR: ${{ runner.temp }}/tinsley-e2e-${{ matrix.distro }}
         run: |
           set -euo pipefail
-          CLI="./target/release/ntscvm"
+          CLI="./target/release/tinsley"
           START_TS=$(date +%s)
 
           "$CLI" instance create \
@@ -121,11 +121,11 @@ jobs:
       - name: Export diagnostic bundle on failure
         if: failure()
         env:
-          NTSCVM_DATA_DIR: ${{ runner.temp }}/ntscvm-e2e-${{ matrix.distro }}
+          TINSLEY_DATA_DIR: ${{ runner.temp }}/tinsley-e2e-${{ matrix.distro }}
         run: |
-          ./target/release/ntscvm diagnose --json || true
-          ./target/release/ntscvm logs --lines 120 || true
-          ./target/release/ntscvm diag -o "diag-${{ matrix.distro }}.zip" || true
+          ./target/release/tinsley diagnose --json || true
+          ./target/release/tinsley logs --lines 120 || true
+          ./target/release/tinsley diag -o "diag-${{ matrix.distro }}.zip" || true
 
       - name: Upload failure diagnostics
         if: failure()
@@ -148,17 +148,17 @@ jobs:
       - name: Fetch and verify QEMU Windows runtime
         run: cargo run -p xtask -- fetch-runtime
 
-      - name: Build ntscvm CLI
-        run: cargo build --release -p ntscvm-cli
+      - name: Build tinsley CLI
+        run: cargo build --release -p tinsley-cli
 
       - name: Verify CLI doctor, cache clean, proxy detect, diagnose, and TCG runtime
         shell: pwsh
         env:
-          NTSCVM_DATA_DIR: ${{ runner.temp }}\ntscvm-win-smoke
-          NTSCVM_RUNTIME_DIR: ${{ github.workspace }}\runtime\qemu
+          TINSLEY_DATA_DIR: ${{ runner.temp }}\tinsley-win-smoke
+          TINSLEY_RUNTIME_DIR: ${{ github.workspace }}\runtime\qemu
         run: |
           $ErrorActionPreference = "Stop"
-          $cli = ".\target\release\ntscvm.exe"
+          $cli = ".\target\release\tinsley.exe"
 
           & $cli doctor --json | Tee-Object -Variable docOut
           $doc = $docOut | ConvertFrom-Json
@@ -179,5 +179,5 @@ jobs:
 
           # Verify QEMU TCG accelerator & qemu-img qcow2 creation work cleanly on Windows runner
           & ".\runtime\qemu\qemu-system-x86_64.exe" --version
-          & ".\runtime\qemu\qemu-img.exe" create -f qcow2 "$env:NTSCVM_DATA_DIR\tcg-smoke.qcow2" 64M
-          & ".\runtime\qemu\qemu-img.exe" info "$env:NTSCVM_DATA_DIR\tcg-smoke.qcow2"
+          & ".\runtime\qemu\qemu-img.exe" create -f qcow2 "$env:TINSLEY_DATA_DIR\tcg-smoke.qcow2" 64M
+          & ".\runtime\qemu\qemu-img.exe" info "$env:TINSLEY_DATA_DIR\tcg-smoke.qcow2"

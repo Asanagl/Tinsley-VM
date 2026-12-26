@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NtscVM-Cage golden image finalization script
+# Tinsley-VM golden image finalization script
 # Disables cloud-init for fast runtime boots (fw_cfg replaces cidata.iso)
 # and minimizes image size before zstd qcow2 compression.
 set -euo pipefail
@@ -8,9 +8,9 @@ echo "[finalize] Configuring cloud-init ConditionPathExists drop-ins for fast ru
 rm -f /etc/cloud/cloud-init.disabled
 for unit in cloud-init-local cloud-init cloud-config cloud-final; do
   mkdir -p "/etc/systemd/system/${unit}.service.d"
-  cat <<'EOF' > "/etc/systemd/system/${unit}.service.d/ntscvm.conf"
+  cat <<'EOF' > "/etc/systemd/system/${unit}.service.d/tinsley.conf"
 [Unit]
-ConditionPathExists=!/sys/firmware/qemu_fw_cfg/by_name/opt/ntscvm/runtime/raw
+ConditionPathExists=!/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw
 EOF
 done
 systemctl daemon-reload 2>/dev/null || true

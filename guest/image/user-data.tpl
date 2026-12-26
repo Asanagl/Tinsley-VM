@@ -1,18 +1,18 @@
 #cloud-config
-# NtscVM-Cage NoCloud cloud-init template for offline golden image build
+# Tinsley-VM NoCloud cloud-init template for offline golden image build
 # Aligned with plan.md Section 6.1 - 6.4
 
-hostname: ntscvm-cage
+hostname: tinsley-vm
 manage_etc_hosts: true
 
 users:
-  - name: ntsc
-    gecos: NtscVM Lab User
+  - name: tinsley
+    gecos: Tinsley-VM Lab User
     shell: /bin/bash
     groups: [sudo, wireshark]
     sudo: ALL=(ALL) NOPASSWD:ALL
     lock_passwd: false
-    plain_text_passwd: ntscvm
+    plain_text_passwd: tinsley
 
 ssh_pwauth: false
 
@@ -72,7 +72,7 @@ write_files:
       unset DBUS_SESSION_BUS_ADDRESS
       exec startxfce4
 
-  - path: /etc/sysctl.d/99-ntscvm-net.conf
+  - path: /etc/sysctl.d/99-tinsley-net.conf
     permissions: '0644'
     content: |
       # Enable IPv4 forwarding for netns / virtual router labs
@@ -128,28 +128,28 @@ runcmd:
     fi
   # Ensure wireshark group and non-root dumpcap capabilities (plan.md Section 6.1)
   - groupadd -f wireshark
-  - usermod -aG wireshark ntsc
+  - usermod -aG wireshark tinsley
   - |
     if [ -x /usr/bin/dumpcap ]; then
       chgrp wireshark /usr/bin/dumpcap
       chmod 750 /usr/bin/dumpcap
       setcap cap_net_raw,cap_net_admin=eip /usr/bin/dumpcap
     fi
-  # Copy desktop shortcuts to /home/ntsc/Desktop if directory exists
-  - mkdir -p /home/ntsc/Desktop /home/ntsc/captures
-  - cp -n /etc/skel/Desktop/*.desktop /home/ntsc/Desktop/ || true
-  - chown -R ntsc:ntsc /home/ntsc
-  # Disable xrdp auto-start at boot so ntscvm-agent manages desktop sessions exclusively
+  # Copy desktop shortcuts to /home/tinsley/Desktop if directory exists
+  - mkdir -p /home/tinsley/Desktop /home/tinsley/captures
+  - cp -n /etc/skel/Desktop/*.desktop /home/tinsley/Desktop/ || true
+  - chown -R tinsley:tinsley /home/tinsley
+  # Disable xrdp auto-start at boot so tinsley-agent manages desktop sessions exclusively
   - systemctl disable xrdp || true
   - systemctl disable xrdp-sesman || true
-  # Deploy ntscvm-agent if staged by build-guest HTTP server
+  # Deploy tinsley-agent if staged by build-guest HTTP server
   - |
     if [ -n "{{AGENT_TARBALL_URL}}" ]; then
-      mkdir -p /opt/ntscvm-agent
-      curl -fsSL "{{AGENT_TARBALL_URL}}" | tar -xz -C /opt/ntscvm-agent
-      cp /opt/ntscvm-agent/systemd/ntscvm-agent.service /etc/systemd/system/ntscvm-agent.service
+      mkdir -p /opt/tinsley-agent
+      curl -fsSL "{{AGENT_TARBALL_URL}}" | tar -xz -C /opt/tinsley-agent
+      cp /opt/tinsley-agent/systemd/tinsley-agent.service /etc/systemd/system/tinsley-agent.service
       systemctl daemon-reload
-      systemctl enable ntscvm-agent.service
+      systemctl enable tinsley-agent.service
     fi
   # Run finalize script if provided, otherwise run inline cleanup
   - |
@@ -159,6 +159,6 @@ runcmd:
 
 power_state:
   mode: poweroff
-  message: "NtscVM-Cage golden image build complete"
+  message: "Tinsley-VM golden image build complete"
   timeout: 30
   condition: true

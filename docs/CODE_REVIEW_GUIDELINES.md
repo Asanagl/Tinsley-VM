@@ -1,6 +1,6 @@
 # Code Review Guidelines（代码审查规范）
 
-由于 **NtscVM-Cage** 同时涉及 **Windows 宿主系统级 Win32 FFI**、**QEMU 虚拟化进程管理**、**Linux Guest 特权守护进程** 与 **Tauri v2 WebView2 桌面端**，所有 Pull Request 在合入 `main` 前均需严格执行本规范。
+由于 **Tinsley-VM** 同时涉及 **Windows 宿主系统级 Win32 FFI**、**QEMU 虚拟化进程管理**、**Linux Guest 特权守护进程** 与 **Tauri v2 WebView2 桌面端**，所有 Pull Request 在合入 `main` 前均需严格执行本规范。
 
 ---
 
@@ -28,11 +28,11 @@
 - **原子写入与下载校验**：关键 JSON 落盘使用唯一临时文件 + `MoveFileExW` 原子替换；镜像下载器必须校验标准 64 位 hex SHA-256、校验 HTTP `206 Content-Range` 起始偏移、支持坏源故障转移并设置合理 `read_timeout`。
 
 ### 维度 C：只读安装目录兼容（Portable / NSIS / MSIX）
-- 严禁向 `<exe_dir>`（MSIX `WindowsApps` 只读目录或提权目录）写入任何文件；所有运行时状态必须落在 `%USERPROFILE%\.ntscvm-cage\`（或 `NTSCVM_DATA_DIR`）。
+- 严禁向 `<exe_dir>`（MSIX `WindowsApps` 只读目录或提权目录）写入任何文件；所有运行时状态必须落在 `%USERPROFILE%\.tinsley-vm\`（或 `TINSLEY_DATA_DIR`）。
 - 存储目录迁移必须校验目标目录不与源目录互为父子嵌套，且保持 `system.qcow2` 相对 `../images/<file>` backing 链完整。
 
 ### 维度 D：虚拟机权限最小化（Guest Stack）
-- `/v1/exec`、`/v1/pty`、Wireshark、Firefox 与 `/v1/files/upload` 产出物必须以非特权用户 `ntsc`（保留 `sudo` 与 `wireshark` 组）运行/归属，禁止以 `root` 运行图形桌面应用。
+- `/v1/exec`、`/v1/pty`、Wireshark、Firefox 与 `/v1/files/upload` 产出物必须以非特权用户 `tinsley`（保留 `sudo` 与 `wireshark` 组）运行/归属，禁止以 `root` 运行图形桌面应用。
 - `/v1/files*` 遍历必须使用 `lstat()`，妥善处理悬空或越界符号链接（不得 HTTP 500 或导致目录 404）。
 - 传入 `tcpdump` 等系统命令的接口名与 BPF 过滤表达式必须经过严格白名单校验、`shlex.split` 拆分及 `--` 选项终结，防止 `-` 选项注入。
 
@@ -46,6 +46,6 @@
 
 - **PR 体积建议**：单次 PR 有效代码改动建议不超过 **400 行**（排除锁文件与测试样本），混合大型重构与功能新增应拆分为多个 PR。
 - **高风险变更**：涉及以下区域的 PR 需经核心维护者做深度架构/安全复审后方可合入：
-  - `crates/ntscvm-core/src/{arch,job_object,qmp,lock,manager,downloader}.rs`
-  - `guest/agent/ntscvm_agent/{auth,pty_shim,files,capture,desktop}.py`
+  - `crates/tinsley-core/src/{arch,job_object,qmp,lock,manager,downloader}.rs`
+  - `guest/agent/tinsley_agent/{auth,pty_shim,files,capture,desktop}.py`
   - `packaging/msix/`、`xtask/` 与 `.github/workflows/`

@@ -1,4 +1,4 @@
-# NtscVM-Cage Debian 13 (Trixie) Desktop Incremental Layer Packages
+# Tinsley-VM Debian 13 (Trixie) Desktop Incremental Layer Packages
 # Aligned with plan.md Section 6.1
 
 # Minimal XFCE4 Desktop

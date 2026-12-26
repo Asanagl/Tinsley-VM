@@ -37,7 +37,7 @@ If you hold an OV/EV Authenticode `.pfx` certificate, set:
 | `WINDOWS_SIGN_PFX_BASE64` | Base64-encoded `.pfx` file contents |
 | `WINDOWS_SIGN_PFX_PASSWORD` | Password protecting the `.pfx` |
 
-When configured, `.github/workflows/release.yml` signs `Tinsley-VM.exe`, `ntscvm.exe`, the NSIS installer (`Tinsley-VM_<ver>_x64-setup.exe`), and the MSIX package with `signtool.exe` (`SHA256` digest + RFC 3161 DigiCert timestamp).
+When configured, `.github/workflows/release.yml` signs `Tinsley-VM.exe`, `tinsley.exe`, the NSIS installer (`Tinsley-VM_<ver>_x64-setup.exe`), and the MSIX package with `signtool.exe` (`SHA256` digest + RFC 3161 DigiCert timestamp).
 
 ---
 
@@ -52,16 +52,16 @@ https://github.com/Asanagl/Tinsley-VM/releases/latest/download/latest.json
 ### Generate an Updater Keypair (One-Time)
 
 ```powershell
-pnpm --dir app/ui exec tauri signer generate -w "$env:USERPROFILE\.tauri\ntscvm-cage.key"
+pnpm --dir app/ui exec tauri signer generate -w "$env:USERPROFILE\.tauri\tinsley-vm.key"
 ```
 
 Store the generated keypair in GitHub Actions Secrets:
 
 | GitHub Secret | Purpose |
 | :--- | :--- |
-| `TAURI_SIGNING_PRIVATE_KEY` | Contents of `ntscvm-cage.key` (used by `tauri build` to sign the NSIS updater bundle) |
+| `TAURI_SIGNING_PRIVATE_KEY` | Contents of `tinsley-vm.key` (used by `tauri build` to sign the NSIS updater bundle) |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Passphrase protecting the private key (empty string if none) |
-| `TAURI_SIGNING_PUBLIC_KEY` | Contents of `ntscvm-cage.key.pub` (embedded into the app binary via `NTSCVM_UPDATER_PUBKEY`) |
+| `TAURI_SIGNING_PUBLIC_KEY` | Contents of `tinsley-vm.key.pub` (embedded into the app binary via `TINSLEY_UPDATER_PUBKEY`) |
 
 When `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PUBLIC_KEY` are configured:
 1. `.github/workflows/release.yml` enables `bundle.createUpdaterArtifacts = true` during `tauri build`.

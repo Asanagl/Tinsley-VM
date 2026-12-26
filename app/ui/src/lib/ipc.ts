@@ -327,7 +327,7 @@ let mockConfig: VmConfig = {
   vcpus: 2,
   memory_mb: 1536,
   accel: 'whpx',
-  storage_dir: 'C:\\Users\\Student\\.ntscvm-cage',
+  storage_dir: 'C:\\Users\\Student\\.tinsley-vm',
   apt_mirror: 'https://mirrors.ustc.edu.cn/debian',
   host_proxy_port: null,
   download_use_proxy: false,
@@ -372,7 +372,7 @@ let mockRuntime: RuntimeState = {
   tier: 'base',
   accel: 'whpx',
   agent_port: 17700,
-  agent_token: 'mock-dev-token-ntscvm',
+  agent_token: 'mock-dev-token-tinsley',
   novnc_port: 16080,
   rdp_port: 13389,
   ssh_port: 2222,
@@ -409,11 +409,11 @@ let mockTempCacheCount = 2;
 let mockTempCacheBytes = 48_234_496;
 let mockUpdateCheckOverride: Partial<UpdateCheckResult> | null = null;
 let mockSerialLogLines: string[] = [
-  '[    0.000000] Linux version 6.12.12-cloud-amd64 (ntscvm-cage)',
+  '[    0.000000] Linux version 6.12.12-cloud-amd64 (tinsley-vm)',
   '[    0.412890] virtio_net virtio1 eth0: renamed from ens3',
   '[    1.184210] cloud-init[418]: NoCloud datasource ready via SMBIOS',
-  '[    2.049302] systemd[1]: Started ntscvm-agent.service - NtscVM Guest Control Plane.',
-  '[    2.115880] ntscvm-agent[524]: listening on 0.0.0.0:7700 (auth=bearer)',
+  '[    2.049302] systemd[1]: Started tinsley-agent.service - Tinsley-VM Guest Control Plane.',
+  '[    2.115880] tinsley-agent[524]: listening on 0.0.0.0:7700 (auth=bearer)',
 ];
 
 function buildMockDiagnosis(errorMessage: string): FailureDiagnosis {
@@ -463,7 +463,7 @@ function buildMockDiagnosis(errorMessage: string): FailureDiagnosis {
     lower.includes('unprovisioned') ||
     lower.includes('raw cloud image') ||
     lower.includes('尚未完成实例装机') ||
-    lower.includes('ntscvm-agent did not become ready')
+    lower.includes('tinsley-agent did not become ready')
   ) {
     return {
       code: 'unprovisioned_image',
@@ -607,18 +607,18 @@ const MOCK_REPO_PACKAGES: { name: string; summary: string }[] = [
 ];
 
 const INITIAL_MOCK_FILES: Record<string, FileEntry[]> = {
-  '/home/ntsc': [
-    { name: 'captures', path: '/home/ntsc/captures', is_dir: true, size: 4096, modified: '2026-12-07 19:20' },
-    { name: 'scripts', path: '/home/ntsc/scripts', is_dir: true, size: 4096, modified: '2026-12-07 18:10' },
-    { name: 'http_lab.py', path: '/home/ntsc/http_lab.py', is_dir: false, size: 1420, modified: '2026-12-07 20:02' },
-    { name: 'notes.md', path: '/home/ntsc/notes.md', is_dir: false, size: 842, modified: '2026-12-07 19:55' },
+  '/home/tinsley': [
+    { name: 'captures', path: '/home/tinsley/captures', is_dir: true, size: 4096, modified: '2026-12-07 19:20' },
+    { name: 'scripts', path: '/home/tinsley/scripts', is_dir: true, size: 4096, modified: '2026-12-07 18:10' },
+    { name: 'http_lab.py', path: '/home/tinsley/http_lab.py', is_dir: false, size: 1420, modified: '2026-12-07 20:02' },
+    { name: 'notes.md', path: '/home/tinsley/notes.md', is_dir: false, size: 842, modified: '2026-12-07 19:55' },
   ],
-  '/home/ntsc/captures': [
-    { name: 'tcp-handshake.pcapng', path: '/home/ntsc/captures/tcp-handshake.pcapng', is_dir: false, size: 245760, modified: '2026-12-07 20:15' },
-    { name: 'dns-trace.pcapng', path: '/home/ntsc/captures/dns-trace.pcapng', is_dir: false, size: 61440, modified: '2026-12-07 20:05' },
+  '/home/tinsley/captures': [
+    { name: 'tcp-handshake.pcapng', path: '/home/tinsley/captures/tcp-handshake.pcapng', is_dir: false, size: 245760, modified: '2026-12-07 20:15' },
+    { name: 'dns-trace.pcapng', path: '/home/tinsley/captures/dns-trace.pcapng', is_dir: false, size: 61440, modified: '2026-12-07 20:05' },
   ],
-  '/home/ntsc/scripts': [
-    { name: 'netns_router.sh', path: '/home/ntsc/scripts/netns_router.sh', is_dir: false, size: 2048, modified: '2026-12-07 18:12' },
+  '/home/tinsley/scripts': [
+    { name: 'netns_router.sh', path: '/home/tinsley/scripts/netns_router.sh', is_dir: false, size: 2048, modified: '2026-12-07 18:12' },
   ],
 };
 
@@ -645,11 +645,11 @@ export function resetMockState(
   mockTempCacheCount = 2;
   mockTempCacheBytes = 48_234_496;
   mockSerialLogLines = overrides?.serialLog ?? [
-    '[    0.000000] Linux version 6.12.12-cloud-amd64 (ntscvm-cage)',
+    '[    0.000000] Linux version 6.12.12-cloud-amd64 (tinsley-vm)',
     '[    0.412890] virtio_net virtio1 eth0: renamed from ens3',
     '[    1.184210] cloud-init[418]: NoCloud datasource ready via SMBIOS',
-    '[    2.049302] systemd[1]: Started ntscvm-agent.service - NtscVM Guest Control Plane.',
-    '[    2.115880] ntscvm-agent[524]: listening on 0.0.0.0:7700 (auth=bearer)',
+    '[    2.049302] systemd[1]: Started tinsley-agent.service - Tinsley-VM Guest Control Plane.',
+    '[    2.115880] tinsley-agent[524]: listening on 0.0.0.0:7700 (auth=bearer)',
   ];
   mockInstalledToolkits = new Set(['net_core', 'packet_sec']);
   if (overrides?.config?.tier === 'desktop') {
@@ -670,7 +670,7 @@ export function resetMockState(
     vcpus: 2,
     memory_mb: 1536,
     accel: 'whpx',
-    storage_dir: 'C:\\Users\\Student\\.ntscvm-cage',
+    storage_dir: 'C:\\Users\\Student\\.tinsley-vm',
     apt_mirror: 'https://mirrors.ustc.edu.cn/debian',
     host_proxy_port: null,
     download_use_proxy: false,
@@ -723,7 +723,7 @@ export function resetMockState(
     tier: mockConfig.tier,
     accel: mockConfig.accel,
     agent_port: 17700,
-    agent_token: 'mock-dev-token-ntscvm',
+    agent_token: 'mock-dev-token-tinsley',
     novnc_port: 16080,
     rdp_port: 13389,
     ssh_port: 2222,
@@ -869,9 +869,9 @@ export const ipc = {
     }
     const target = distro ?? 'debian13';
     return [
-      { name: 'USTC', url: `https://mirrors.ustc.edu.cn/ntscvm/${target}.qcow2`, latency_ms: 22, selected: true },
-      { name: 'TUNA', url: `https://mirrors.tuna.tsinghua.edu.cn/ntscvm/${target}.qcow2`, latency_ms: 34, selected: false },
-      { name: 'Aliyun', url: `https://mirrors.aliyun.com/ntscvm/${target}.qcow2`, latency_ms: 48, selected: false },
+      { name: 'USTC', url: `https://mirrors.ustc.edu.cn/tinsley-vm/${target}.qcow2`, latency_ms: 22, selected: true },
+      { name: 'TUNA', url: `https://mirrors.tuna.tsinghua.edu.cn/tinsley-vm/${target}.qcow2`, latency_ms: 34, selected: false },
+      { name: 'Aliyun', url: `https://mirrors.aliyun.com/tinsley-vm/${target}.qcow2`, latency_ms: 48, selected: false },
     ];
   },
 
@@ -895,12 +895,12 @@ export const ipc = {
       if (onProgress || onLog) {
         const { listen } = await import('@tauri-apps/api/event');
         if (onProgress) {
-          unlistenProgress = await listen<DownloadProgress>('ntscvm://download-progress', (evt) => {
+          unlistenProgress = await listen<DownloadProgress>('tinsley://download-progress', (evt) => {
             onProgress(evt.payload);
           });
         }
         if (onLog) {
-          unlistenLogs = await listen<ProvisionLogChunk>('ntscvm://provision-log', (evt) => {
+          unlistenLogs = await listen<ProvisionLogChunk>('tinsley://provision-log', (evt) => {
             onLog(evt.payload);
           });
         }
@@ -981,13 +981,13 @@ export const ipc = {
       phase: 'provisioning',
       step_index: 3,
       step_total: 6,
-      stage_message: 'Installing ntscvm-agent & selected toolkits',
+      stage_message: 'Installing tinsley-agent & selected toolkits',
     });
     onLog?.({
       instance_id: tempId,
       source: 'guest',
       lines: [
-        `[step 3/6] packages: Installing ntscvm-agent & toolkits (${toolkits.join(', ') || 'base'})`,
+        `[step 3/6] packages: Installing tinsley-agent & toolkits (${toolkits.join(', ') || 'base'})`,
       ],
     });
     await new Promise((r) => setTimeout(r, 90));
@@ -1191,7 +1191,7 @@ export const ipc = {
       let unlisten: (() => void) | undefined;
       if (onProgress) {
         const { listen } = await import('@tauri-apps/api/event');
-        unlisten = await listen<DownloadProgress>('ntscvm://download-progress', (evt) => {
+        unlisten = await listen<DownloadProgress>('tinsley://download-progress', (evt) => {
           onProgress(evt.payload);
         });
       }
@@ -1302,7 +1302,7 @@ export const ipc = {
       let unlisten: (() => void) | undefined;
       if (onProgress) {
         const { listen } = await import('@tauri-apps/api/event');
-        unlisten = await listen<DownloadProgress>('ntscvm://download-progress', (evt) => {
+        unlisten = await listen<DownloadProgress>('tinsley://download-progress', (evt) => {
           onProgress(evt.payload);
         });
       }
@@ -1370,7 +1370,7 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke<string>('cmd_open_external_ssh');
     }
-    return `wt.exe ssh -F "%USERPROFILE%\\.ntscvm-cage\\ssh\\config" ntscvm`;
+    return `wt.exe ssh -F "%USERPROFILE%\\.tinsley-vm\\ssh\\config" tinsley`;
   },
 
   async startDesktop(mode: DesktopMode): Promise<{ novnc_port?: number | null; rdp_port?: number | null }> {
@@ -1405,7 +1405,7 @@ export const ipc = {
       mockConfig.instances?.[0];
     const activeId = active?.id ?? 'default';
     return {
-      username: active?.guest_username || 'ntsc',
+      username: active?.guest_username || 'tinsley',
       vnc_password: 'mock-vnc-password',
       rdp_password: 'mock-rdp-password',
       root_password: mockRootPasswords[activeId] || 'mock-root-password',
@@ -1431,7 +1431,7 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke('cmd_capture_start', { name });
     }
-    const file = `/home/ntsc/captures/${name || `capture-${Date.now()}.pcapng`}`;
+    const file = `/home/tinsley/captures/${name || `capture-${Date.now()}.pcapng`}`;
     mockHealth = { ...mockHealth, capture_active: true, capture_file: file };
     return { file };
   },
@@ -1440,10 +1440,10 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke('cmd_capture_stop');
     }
-    const file = mockHealth.capture_file || '/home/ntsc/captures/edge-capture.pcapng';
+    const file = mockHealth.capture_file || '/home/tinsley/captures/edge-capture.pcapng';
     mockHealth = { ...mockHealth, capture_active: false, capture_file: null };
-    if (!mockFilesMap['/home/ntsc/captures'].some((f) => f.path === file)) {
-      mockFilesMap['/home/ntsc/captures'].unshift({
+    if (!mockFilesMap['/home/tinsley/captures'].some((f) => f.path === file)) {
+      mockFilesMap['/home/tinsley/captures'].unshift({
         name: file.split('/').pop() || 'capture.pcapng',
         path: file,
         is_dir: false,
@@ -1560,7 +1560,7 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke('cmd_export_diagnostics');
     }
-    return { zip_path: `${mockConfig.storage_dir}\\logs\\ntscvm-diagnostics-sanitized.zip` };
+    return { zip_path: `${mockConfig.storage_dir}\\logs\\tinsley-diagnostics-sanitized.zip` };
   },
 
   async listHostSshKeys(): Promise<string[]> {
@@ -1689,7 +1689,7 @@ export const ipc = {
     if (isTauriRuntime()) {
       return tauriInvoke<string | null>('cmd_pick_folder', { title });
     }
-    return 'D:\\NtscVM-Data';
+    return 'D:\\Tinsley-VM-Data';
   },
 
   async saveFile(defaultName: string): Promise<string | null> {
@@ -1881,7 +1881,7 @@ export const ipc = {
       let unlisten: (() => void) | undefined;
       if (onProgress) {
         const { listen } = await import('@tauri-apps/api/event');
-        unlisten = await listen<UpdateProgressEvent>('ntscvm://update-progress', (evt) => {
+        unlisten = await listen<UpdateProgressEvent>('tinsley://update-progress', (evt) => {
           onProgress(evt.payload);
         });
       }

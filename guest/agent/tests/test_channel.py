@@ -8,15 +8,15 @@ from typing import Any
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from ntscvm_agent.app import build_healthz_payload, create_app
-from ntscvm_agent.channel import (
+from tinsley_agent.app import build_healthz_payload, create_app
+from tinsley_agent.channel import (
     IDLE_BACKOFF_SEC,
     MAX_LINE_BYTES,
     AgentChannelServer,
     encode_frame,
 )
-from ntscvm_agent.config import RuntimeConfig
-from ntscvm_agent.metrics import MetricsCollector
+from tinsley_agent.config import RuntimeConfig
+from tinsley_agent.metrics import MetricsCollector
 
 
 class FakeTransport:
@@ -159,7 +159,7 @@ async def test_rate_change_2000_to_0_and_state_change_events() -> None:
                     {"protocol": "tcp", "bind_addr": "0.0.0.0", "port": 8080}
                 )
                 state["desktop"] = {"mode": "vnc", "status": "running"}
-                state["capture"] = {"active": True, "file_path": "/home/ntsc/captures/a.pcapng"}
+                state["capture"] = {"active": True, "file_path": "/home/tinsley/captures/a.pcapng"}
                 clock.advance(1.0)
                 return b"", False
             return b"", False
@@ -239,7 +239,7 @@ async def test_health_frame_payload_matches_http_healthz(tmp_path: Path) -> None
     (stats / "rx_bytes").write_text("4096\n", encoding="utf-8")
     (stats / "tx_bytes").write_text("8192\n", encoding="utf-8")
 
-    home = tmp_path / "home" / "ntsc"
+    home = tmp_path / "home" / "tinsley"
     home.mkdir(parents=True)
 
     cfg = RuntimeConfig(
@@ -317,9 +317,9 @@ async def test_channel_retries_device_appearance_for_udev_race(
 ) -> None:
     from types import SimpleNamespace
 
-    import ntscvm_agent.channel as ch_mod
+    import tinsley_agent.channel as ch_mod
 
-    device = tmp_path / "org.ntscvm.agent"
+    device = tmp_path / "org.tinsley.agent"
     clock = FakeClock(0.0)
     sleeps: list[float] = []
     checks = 0
@@ -370,7 +370,7 @@ async def test_channel_device_retry_times_out_bounded(
 ) -> None:
     from types import SimpleNamespace
 
-    import ntscvm_agent.channel as ch_mod
+    import tinsley_agent.channel as ch_mod
 
     device = tmp_path / "never-created"
     clock = FakeClock(0.0)

@@ -41,8 +41,8 @@ body:
   - type: textarea
     id: doctor_output
     attributes:
-      label: "`ntscvm doctor --json` 输出"
-      description: 便携版或 CLI 可执行 `ntscvm.exe doctor --json` 获取环境体检信息
+      label: "`tinsley doctor --json` 输出"
+      description: 便携版或 CLI 可执行 `tinsley.exe doctor --json` 获取环境体检信息
       render: json
   - type: textarea
     id: steps

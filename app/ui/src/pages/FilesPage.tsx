@@ -27,7 +27,7 @@ export const FilesPage: React.FC<FilesPageProps> = React.memo(({ snapshot }) => 
   const activeInstance =
     snapshot.config.instances?.find((i) => i.id === activeInstanceId) ??
     snapshot.config.instances?.[0];
-  const rootDir = `/home/${activeInstance?.guest_username || 'ntsc'}`;
+  const rootDir = `/home/${activeInstance?.guest_username || 'tinsley'}`;
 
   const [dirPath, setDirPath] = useState(rootDir);
   const [entries, setEntries] = useState<FileEntry[]>([]);

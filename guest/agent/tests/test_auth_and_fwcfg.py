@@ -7,27 +7,27 @@ from pathlib import Path
 
 from aiohttp.test_utils import TestClient, TestServer
 
-from ntscvm_agent.app import create_app
-from ntscvm_agent.bootstrap import configure_ssh_authorized_keys
-from ntscvm_agent.config import RuntimeConfig, load_fw_cfg
+from tinsley_agent.app import create_app
+from tinsley_agent.bootstrap import configure_ssh_authorized_keys
+from tinsley_agent.config import RuntimeConfig, load_fw_cfg
 
 
 def test_load_fw_cfg_with_null_padding(tmp_path: Path, monkeypatch) -> None:
     fw_file = tmp_path / "fw_cfg.json"
     payload = {
         "agent_token": "secret-token-123",
-        "ssh_public_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest ntsc@host"],
+        "ssh_public_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest tinsley@host"],
         "desktop_mode": "vnc",
         "host_proxy_port": 7890,
         "auto_apt_mirror": False,
     }
     fw_file.write_bytes(json.dumps(payload).encode("utf-8") + b"\x00\x00")
-    monkeypatch.setenv("NTSCVM_FW_CFG_PATH", str(fw_file))
-    monkeypatch.delenv("NTSCVM_AGENT_TOKEN", raising=False)
+    monkeypatch.setenv("TINSLEY_FW_CFG_PATH", str(fw_file))
+    monkeypatch.delenv("TINSLEY_AGENT_TOKEN", raising=False)
 
     cfg = load_fw_cfg()
     assert cfg.agent_token == "secret-token-123"
-    assert cfg.ssh_public_keys == ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest ntsc@host"]
+    assert cfg.ssh_public_keys == ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest tinsley@host"]
     assert cfg.desktop_mode == "vnc"
     assert cfg.host_proxy_port == 7890
     assert cfg.auto_apt_mirror is False
@@ -40,7 +40,7 @@ def test_configure_ssh_authorized_keys_idempotent(tmp_path: Path) -> None:
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIone user1@host",
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItwo user2@host",
         ],
-        home_root=tmp_path / "home" / "ntsc",
+        home_root=tmp_path / "home" / "tinsley",
     )
     path1 = configure_ssh_authorized_keys(cfg)
     path2 = configure_ssh_authorized_keys(cfg)

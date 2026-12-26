@@ -1,4 +1,4 @@
-# NtscVM-Cage Debian 13 (Trixie) Base Layer Packages
+# Tinsley-VM Debian 13 (Trixie) Base Layer Packages
 # Aligned with plan.md Section 6.2
 
 # L2 / L3 Observation & Diagnostics

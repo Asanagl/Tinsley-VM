@@ -7,12 +7,12 @@ from pathlib import Path
 from aiohttp import FormData
 from aiohttp.test_utils import TestClient, TestServer
 
-from ntscvm_agent.app import create_app
-from ntscvm_agent.config import RuntimeConfig
+from tinsley_agent.app import create_app
+from tinsley_agent.config import RuntimeConfig
 
 
 async def test_files_list_upload_download_and_traversal_guard(tmp_path: Path) -> None:
-    home = tmp_path / "home" / "ntsc"
+    home = tmp_path / "home" / "tinsley"
     home.mkdir(parents=True)
     cfg = RuntimeConfig(agent_token="tok", home_root=home)
     app = create_app(cfg)
@@ -35,8 +35,8 @@ async def test_files_list_upload_download_and_traversal_guard(tmp_path: Path) ->
         ls_data = await r_ls.json()
         assert [e["name"] for e in ls_data["entries"]] == ["test.pcapng"]
 
-        # /home/ntsc/ prefix normalization
-        r_ls_abs = await client.get("/v1/files?path=/home/ntsc/captures", headers=headers)
+        # /home/tinsley/ prefix normalization
+        r_ls_abs = await client.get("/v1/files?path=/home/tinsley/captures", headers=headers)
         assert r_ls_abs.status == 200
         assert [e["name"] for e in (await r_ls_abs.json())["entries"]] == ["test.pcapng"]
 
@@ -99,8 +99,8 @@ async def test_apt_mirror_concurrent_probe_and_atomic_write(tmp_path: Path) -> N
 
 
 async def test_network_proxy_sync_and_clear(tmp_path: Path) -> None:
-    apt_conf = tmp_path / "etc" / "apt" / "apt.conf.d" / "99ntscvm-proxy"
-    profile_sh = tmp_path / "etc" / "profile.d" / "ntscvm-proxy.sh"
+    apt_conf = tmp_path / "etc" / "apt" / "apt.conf.d" / "99tinsley-proxy"
+    profile_sh = tmp_path / "etc" / "profile.d" / "tinsley-proxy.sh"
     cfg = RuntimeConfig(
         agent_token="tok",
         home_root=tmp_path,

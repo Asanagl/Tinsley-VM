@@ -16,7 +16,7 @@
 
 - Windows 宿主机权限提升、DLL 搜索路径劫持或任意命令执行（如 `cmd.exe` / PowerShell / QEMU 参数注入）；
 - QMP / HMP 选项注入或 `0.0.0.0` 局域网暴露防护绕过；
-- `ntscvm-agent` Bearer Token 鉴权绕过、代理泄漏（`127.0.0.1` 未绕过系统代理）或 `/v1/files*` 路径/符号链接穿越；
+- `tinsley-agent` Bearer Token 鉴权绕过、代理泄漏（`127.0.0.1` 未绕过系统代理）或 `/v1/files*` 路径/符号链接穿越；
 - Guest Agent 内命令/参数注入（如 `tcpdump` 参数注入、非预期的 `root` 图形界面/进程提权）；
 - 镜像/运行时下载器的 SHA-256 校验绕过；
 - 诊断包导出（`events.rs`）未脱敏 Token、私钥或凭据。

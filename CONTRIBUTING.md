@@ -27,7 +27,7 @@
 - **`type`**：`feat` | `fix` | `docs` | `refactor` | `perf` | `test` | `build` | `ci` | `chore`
 - **`scope`**：`core` | `cli` | `tauri` | `ui` | `agent` | `image` | `xtask` | `msix` | `docs`
 - 示例：
-  - `fix(agent): ensure uploaded files are owned by ntsc user`
+  - `fix(agent): ensure uploaded files are owned by tinsley user`
   - `feat(ui): display active RX/TX rates on SLIRP topology nodes`
   - `docs(contracts): document /v1/capture/start bpf validation rules`
 

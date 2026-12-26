@@ -105,8 +105,8 @@ export const XtermPane = React.memo(
 
       const promptStr = () =>
         shellRef.current === 'zsh'
-          ? '\x1b[32mntsc@tinsley-vm\x1b[0m \x1b[36m~\x1b[0m \x1b[34m›\x1b[0m '
-          : '\x1b[32mntsc@tinsley-vm\x1b[0m:\x1b[36m~\x1b[0m$ ';
+          ? '\x1b[32mtinsley@tinsley-vm\x1b[0m \x1b[36m~\x1b[0m \x1b[34m›\x1b[0m '
+          : '\x1b[32mtinsley@tinsley-vm\x1b[0m:\x1b[36m~\x1b[0m$ ';
 
       const handlePreviewInput = (data: string) => {
         const term = termRef.current;
