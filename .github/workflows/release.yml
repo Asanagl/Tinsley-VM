@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.2; defaults to current tag ref)"
+        description: "Release tag (e.g. v0.3.0; defaults to current tag ref)"
         required: false
         default: ""
       overwrite_release:
@@ -15,9 +15,16 @@ on:
         required: false
         type: boolean
         default: false
+      require_signing:
+        description: "Fail closed if no Authenticode signing provider (SignPath/Azure/PFX) is configured"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-and-release:
@@ -55,6 +62,30 @@ jobs:
           "is_prerelease=$preStr" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Resolved tag=$tag ver=$ver ver4=$ver4 is_prerelease=$preStr"
 
+      - name: Resolve Authenticode signing provider
+        id: sign_cfg
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ secrets.SIGNPATH_ORG_ID }}
+          AZURE_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          INPUT_REQUIRE_SIGNING: ${{ inputs.require_signing }}
+          VAR_REQUIRE_SIGNING: ${{ vars.REQUIRE_RELEASE_SIGNING }}
+        run: |
+          $useSignPath = (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)) -and (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORG_ID))
+          $useAzure = (-not $useSignPath) -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_ENDPOINT)) -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID))
+          $usePfx = (-not $useSignPath) -and (-not $useAzure) -and (-not [string]::IsNullOrWhiteSpace($env:PFX_B64))
+          $provider = if ($useSignPath) { "signpath" } elseif ($useAzure) { "azure" } elseif ($usePfx) { "pfx" } else { "none" }
+          $mustSign = ($env:INPUT_REQUIRE_SIGNING -eq "true") -or ($env:VAR_REQUIRE_SIGNING -eq "true")
+          if ($mustSign -and $provider -eq "none") {
+            Write-Error "Release signing is required (require_signing / REQUIRE_RELEASE_SIGNING=true), but no SignPath/Azure/PFX signing secrets are configured."
+            exit 1
+          }
+          "provider=$provider" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Selected Authenticode signing provider: $provider (required=$mustSign)"
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: Swatinem/rust-cache@v2
@@ -74,13 +105,136 @@ jobs:
       - name: Fetch and verify QEMU runtime
         run: cargo run -p xtask -- fetch-runtime
 
-      - name: Build release CLI (tinsley.exe)
-        run: cargo build --release -p tinsley-cli
-
       - name: Install UI dependencies
         run: pnpm --dir app/ui install --frozen-lockfile
 
-      - name: Build Tauri NSIS installer (with optional updater signatures)
+      - name: Build inner CLI binary (tinsley.exe)
+        run: cargo build --release -p tinsley-cli
+
+      - name: Build inner GUI binary (tinsley-vm.exe, --no-bundle)
+        shell: pwsh
+        env:
+          TINSLEY_UPDATER_PUBKEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
+        run: |
+          node app/ui/node_modules/@tauri-apps/cli/tauri.js build --no-bundle
+          if ($LASTEXITCODE -ne 0) { throw "tauri build --no-bundle failed with exit code $LASTEXITCODE" }
+
+      # Stage 1: Sign ONLY project-owned inner binaries (tinsley.exe & tinsley-vm.exe). Never submit upstream QEMU.
+      - name: Stage unsigned inner binaries for SignPath
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item "stage-unsigned-binaries" -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "stage-unsigned-binaries" | Out-Null
+          Copy-Item "target/release/tinsley.exe" "stage-unsigned-binaries/tinsley.exe" -Force
+          Copy-Item "app/src-tauri/target/release/tinsley-vm.exe" "stage-unsigned-binaries/tinsley-vm.exe" -Force
+
+      - name: Upload unsigned inner binaries artifact (SignPath)
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        id: upload_unsigned_bins
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-binaries-${{ steps.ver.outputs.tag }}
+          path: stage-unsigned-binaries/*
+          if-no-files-found: error
+
+      - name: Sign inner binaries via SignPath Foundation
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'tinsley-vm' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_BINARIES_ARTIFACT_CONFIG || 'zip-binaries' }}
+          github-artifact-id: ${{ steps.upload_unsigned_bins.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: stage-signed-binaries
+
+      - name: Install signed inner binaries (SignPath)
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $signedCli = Get-ChildItem "stage-signed-binaries" -Recurse -Filter "tinsley.exe" -File | Select-Object -First 1
+          $signedGui = Get-ChildItem "stage-signed-binaries" -Recurse -Filter "tinsley-vm.exe" -File | Select-Object -First 1
+          if (-not $signedCli) { throw "Signed tinsley.exe not found in stage-signed-binaries" }
+          if (-not $signedGui) { throw "Signed tinsley-vm.exe not found in stage-signed-binaries" }
+          Copy-Item $signedCli.FullName "target/release/tinsley.exe" -Force
+          Copy-Item $signedGui.FullName "app/src-tauri/target/release/tinsley-vm.exe" -Force
+
+      - name: Stage inner binaries for Azure Trusted Signing
+        if: steps.sign_cfg.outputs.provider == 'azure'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item "stage-azure-binaries" -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "stage-azure-binaries" | Out-Null
+          Copy-Item "target/release/tinsley.exe" "stage-azure-binaries/tinsley.exe" -Force
+          Copy-Item "app/src-tauri/target/release/tinsley-vm.exe" "stage-azure-binaries/tinsley-vm.exe" -Force
+
+      - name: Sign inner binaries via Azure Trusted Signing
+        if: steps.sign_cfg.outputs.provider == 'azure'
+        uses: azure/trusted-signing-action@v0.5.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          files-folder: stage-azure-binaries
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Install signed inner binaries (Azure)
+        if: steps.sign_cfg.outputs.provider == 'azure'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Copy-Item "stage-azure-binaries/tinsley.exe" "target/release/tinsley.exe" -Force
+          Copy-Item "stage-azure-binaries/tinsley-vm.exe" "app/src-tauri/target/release/tinsley-vm.exe" -Force
+
+      - name: Sign inner binaries via PFX certificate
+        if: steps.sign_cfg.outputs.provider == 'pfx'
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          PFX_PWD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pfxPath = Join-Path $env:RUNNER_TEMP "tinsley-codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found on Windows runner" }
+            foreach ($t in @("target/release/tinsley.exe", "app/src-tauri/target/release/tinsley-vm.exe")) {
+              Write-Host "Signing $t"
+              & $signtool sign /f $pfxPath /p $env:PFX_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $t
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $t with exit code $LASTEXITCODE" }
+            }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Verify inner binary Authenticode signatures (fail-closed)
+        if: steps.sign_cfg.outputs.provider != 'none'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($f in @("target/release/tinsley.exe", "app/src-tauri/target/release/tinsley-vm.exe")) {
+            $sig = Get-AuthenticodeSignature -FilePath $f
+            Write-Host "$f => $($sig.Status) ($($sig.SignerCertificate.Subject))"
+            if ($sig.Status -ne "Valid") {
+              throw "Authenticode verification failed for $f (status=$($sig.Status)): $($sig.StatusMessage)"
+            }
+          }
+
+      - name: Bundle Tauri NSIS installer without relinking or patching inner binary
         shell: pwsh
         env:
           TINSLEY_UPDATER_PUBKEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
@@ -88,28 +242,144 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
-            Write-Host "Tauri updater signing key detected; generating updater artifacts (.sig)."
-            node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis --config '{"bundle":{"createUpdaterArtifacts":true}}'
+            Write-Host "Tauri updater signing key detected; bundling NSIS with --no-binary-patching and updater artifacts (.sig)."
+            node app/ui/node_modules/@tauri-apps/cli/tauri.js bundle --bundles nsis --no-binary-patching --config '{"bundle":{"createUpdaterArtifacts":true}}'
           } else {
-            Write-Host "TAURI_SIGNING_PRIVATE_KEY not configured; building standard unsigned NSIS installer."
-            node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis
+            Write-Host "TAURI_SIGNING_PRIVATE_KEY not configured; bundling standard NSIS installer with --no-binary-patching."
+            node app/ui/node_modules/@tauri-apps/cli/tauri.js bundle --bundles nsis --no-binary-patching
+          }
+          if ($LASTEXITCODE -ne 0) { throw "tauri bundle --bundles nsis failed with exit code $LASTEXITCODE" }
+
+      - name: Re-verify inner GUI binary stayed signed after NSIS bundle
+        if: steps.sign_cfg.outputs.provider != 'none'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $f = "app/src-tauri/target/release/tinsley-vm.exe"
+          $sig = Get-AuthenticodeSignature -FilePath $f
+          Write-Host "Post-bundle $f => $($sig.Status)"
+          if ($sig.Status -ne "Valid") {
+            throw "Inner binary signature was invalidated during NSIS bundling (status=$($sig.Status))."
           }
 
-      - name: Resolve signing configuration
-        id: sign_cfg
+      - name: Package Portable, optional MSIX, and QEMU runtime
         shell: pwsh
         env:
-          AZURE_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
-          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
-          PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          REL_VER: ${{ steps.ver.outputs.ver }}
+          REL_VER4: ${{ steps.ver.outputs.ver4 }}
+          SIGN_PROVIDER: ${{ steps.sign_cfg.outputs.provider }}
+          SIGNPATH_MSIX_CONFIG: ${{ vars.SIGNPATH_MSIX_ARTIFACT_CONFIG }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
         run: |
-          $useAzure = (-not [string]::IsNullOrWhiteSpace($env:AZURE_ENDPOINT)) -and (-not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID))
-          $usePfx = (-not $useAzure) -and (-not [string]::IsNullOrWhiteSpace($env:PFX_B64))
-          "azure=$(if ($useAzure) { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "pfx=$(if ($usePfx) { 'true' } else { 'false' })" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $ErrorActionPreference = "Stop"
+          cargo run -p xtask -- package-portable --version "$env:REL_VER"
+          if ($LASTEXITCODE -ne 0) { throw "package-portable failed" }
 
-      - name: Sign Windows binaries via Azure Trusted Signing (if configured)
-        if: steps.sign_cfg.outputs.azure == 'true'
+          $shouldPackageMsix = ($env:SIGN_PROVIDER -eq "none") -or ($env:SIGN_PROVIDER -eq "pfx") -or ($env:SIGN_PROVIDER -eq "azure") -or (($env:SIGN_PROVIDER -eq "signpath") -and (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_MSIX_CONFIG)))
+          if ($shouldPackageMsix) {
+            $msixArgs = @("run", "-p", "xtask", "--", "package-msix", "--version", "$env:REL_VER4")
+            if (-not [string]::IsNullOrWhiteSpace($env:MSIX_PUBLISHER)) {
+              $msixArgs += @("--publisher", $env:MSIX_PUBLISHER)
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:MSIX_PUBLISHER_DISPLAY_NAME)) {
+              $msixArgs += @("--publisher-display-name", $env:MSIX_PUBLISHER_DISPLAY_NAME)
+            }
+            if ($env:SIGN_PROVIDER -eq "none") {
+              $msixArgs += "--self-sign-dev"
+            }
+            & cargo @msixArgs
+            if ($LASTEXITCODE -ne 0) { throw "package-msix failed" }
+          } else {
+            Write-Host "Skipping MSIX packaging: SIGNPATH_MSIX_ARTIFACT_CONFIG is not set (refusing to publish an unsigned MSIX)."
+          }
+
+          cargo run -p xtask -- package-qemu-runtime
+          if ($LASTEXITCODE -ne 0) { throw "package-qemu-runtime failed" }
+
+      # Stage 2: Sign outer NSIS installer (and optionally MSIX) after bundling.
+      - name: Stage unsigned NSIS installer for SignPath
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item "stage-unsigned-installer" -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path "stage-unsigned-installer" | Out-Null
+          $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_*_x64-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found" }
+          Copy-Item $nsis.FullName (Join-Path "stage-unsigned-installer" $nsis.Name) -Force
+
+      - name: Upload unsigned NSIS installer artifact (SignPath)
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        id: upload_unsigned_nsis
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-installer-${{ steps.ver.outputs.tag }}
+          path: stage-unsigned-installer/*.exe
+          if-no-files-found: error
+
+      - name: Sign NSIS installer via SignPath Foundation
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'tinsley-vm' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIG || 'nsis-installer' }}
+          github-artifact-id: ${{ steps.upload_unsigned_nsis.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: stage-signed-installer
+
+      - name: Install signed NSIS installer (SignPath)
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_*_x64-setup.exe" | Select-Object -First 1
+          $signed = Get-ChildItem "stage-signed-installer" -Recurse -Filter "Tinsley-VM_*_x64-setup.exe" -File | Select-Object -First 1
+          if (-not $signed) { throw "Signed NSIS installer not found in stage-signed-installer" }
+          Copy-Item $signed.FullName $nsis.FullName -Force
+
+      - name: Upload unsigned MSIX artifact (SignPath, optional)
+        if: steps.sign_cfg.outputs.provider == 'signpath' && vars.SIGNPATH_MSIX_ARTIFACT_CONFIG != ''
+        id: upload_unsigned_msix
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-msix-${{ steps.ver.outputs.tag }}
+          path: target/bundle/msix/Tinsley-VM_*_x64.msix
+          if-no-files-found: error
+
+      - name: Sign MSIX via SignPath Foundation (optional)
+        if: steps.sign_cfg.outputs.provider == 'signpath' && vars.SIGNPATH_MSIX_ARTIFACT_CONFIG != ''
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORG_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'tinsley-vm' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_MSIX_ARTIFACT_CONFIG }}
+          github-artifact-id: ${{ steps.upload_unsigned_msix.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: stage-signed-msix
+
+      - name: Install and verify signed MSIX (SignPath, optional)
+        if: steps.sign_cfg.outputs.provider == 'signpath' && vars.SIGNPATH_MSIX_ARTIFACT_CONFIG != ''
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $msix = Get-Item "target/bundle/msix/Tinsley-VM_*_x64.msix" | Select-Object -First 1
+          $signed = Get-ChildItem "stage-signed-msix" -Recurse -Filter "Tinsley-VM_*_x64.msix" -File | Select-Object -First 1
+          if (-not $signed) { throw "Signed MSIX not found in stage-signed-msix" }
+          Copy-Item $signed.FullName $msix.FullName -Force
+          $sig = Get-AuthenticodeSignature -FilePath $msix.FullName
+          Write-Host "$($msix.Name) => $($sig.Status)"
+          if ($sig.Status -ne "Valid") {
+            throw "Authenticode verification failed for MSIX (status=$($sig.Status)): $($sig.StatusMessage)"
+          }
+
+      - name: Sign NSIS installer via Azure Trusted Signing
+        if: steps.sign_cfg.outputs.provider == 'azure'
         uses: azure/trusted-signing-action@v0.5.0
         with:
           azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
@@ -124,57 +394,91 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
-      - name: Sign Windows binaries via PFX certificate (if configured)
-        if: steps.sign_cfg.outputs.pfx == 'true'
+      - name: Sign MSIX via Azure Trusted Signing
+        if: steps.sign_cfg.outputs.provider == 'azure'
+        uses: azure/trusted-signing-action@v0.5.0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_PROFILE }}
+          files-folder: target/bundle/msix
+          files-folder-filter: msix
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Sign NSIS installer and MSIX via PFX certificate
+        if: steps.sign_cfg.outputs.provider == 'pfx'
         shell: pwsh
         env:
-          REL_VER: ${{ steps.ver.outputs.ver }}
           PFX_B64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           PFX_PWD: ${{ secrets.WINDOWS_SIGN_PFX_PASSWORD }}
         run: |
           $ErrorActionPreference = "Stop"
           $pfxPath = Join-Path $env:RUNNER_TEMP "tinsley-codesign.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
-            Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-          if (-not $signtool) { throw "signtool.exe not found on Windows runner" }
-          $targets = @(
-            "target/release/tinsley.exe",
-            "app/src-tauri/target/release/tinsley-vm.exe",
-            "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_$($env:REL_VER)_x64-setup.exe"
-          ) | Where-Object { Test-Path $_ }
-          foreach ($t in $targets) {
-            Write-Host "Signing $t"
-            & $signtool sign /f $pfxPath /p $env:PFX_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $t
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw "signtool.exe not found on Windows runner" }
+            $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_*_x64-setup.exe" | Select-Object -First 1
+            if (-not $nsis) { throw "NSIS installer not found" }
+            $msix = Get-Item "target/bundle/msix/Tinsley-VM_*_x64.msix" | Select-Object -First 1
+            if (-not $msix) { throw "MSIX package not found" }
+            foreach ($target in @($nsis, $msix)) {
+              Write-Host "Signing $($target.Name)"
+              & $signtool sign /f $pfxPath /p $env:PFX_PWD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $target.FullName
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $($target.Name) with exit code $LASTEXITCODE" }
+            }
+          } finally {
+            Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
           }
-          Remove-Item $pfxPath -Force
+
+      - name: Verify outer NSIS installer and MSIX Authenticode signatures (fail-closed)
+        if: steps.sign_cfg.outputs.provider != 'none'
+        shell: pwsh
+        env:
+          SIGN_PROVIDER: ${{ steps.sign_cfg.outputs.provider }}
+          SIGNPATH_MSIX_CONFIG: ${{ vars.SIGNPATH_MSIX_ARTIFACT_CONFIG }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_*_x64-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found for signature verification" }
+          $sig = Get-AuthenticodeSignature -FilePath $nsis.FullName
+          Write-Host "$($nsis.Name) => $($sig.Status) ($($sig.SignerCertificate.Subject))"
+          if ($sig.Status -ne "Valid") {
+            throw "Authenticode verification failed for $($nsis.Name) (status=$($sig.Status)): $($sig.StatusMessage)"
+          }
+          $expectMsix = ($env:SIGN_PROVIDER -eq "pfx") -or ($env:SIGN_PROVIDER -eq "azure") -or (($env:SIGN_PROVIDER -eq "signpath") -and (-not [string]::IsNullOrWhiteSpace($env:SIGNPATH_MSIX_CONFIG)))
+          if ($expectMsix) {
+            $msix = Get-Item "target/bundle/msix/Tinsley-VM_*_x64.msix" | Select-Object -First 1
+            if (-not $msix) { throw "MSIX package not found for signature verification" }
+            $msixSig = Get-AuthenticodeSignature -FilePath $msix.FullName
+            Write-Host "$($msix.Name) => $($msixSig.Status) ($($msixSig.SignerCertificate.Subject))"
+            if ($msixSig.Status -ne "Valid") {
+              throw "Authenticode verification failed for $($msix.Name) (status=$($msixSig.Status)): $($msixSig.StatusMessage)"
+            }
+          }
 
       - name: Re-sign Tauri updater signature after Authenticode signing (if both configured)
-        if: steps.sign_cfg.outputs.azure == 'true' || steps.sign_cfg.outputs.pfx == 'true'
+        if: steps.sign_cfg.outputs.provider != 'none'
         shell: pwsh
         env:
           REL_VER: ${{ steps.ver.outputs.ver }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
+          $ErrorActionPreference = "Stop"
           if (-not [string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
             $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_*_x64-setup.exe" | Select-Object -First 1
-            if ($nsis) {
-              Write-Host "Regenerating Tauri updater signature (.sig) for Authenticode-signed $($nsis.Name)..."
-              node app/ui/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$env:REL_VER" "$($nsis.FullName)"
-              if ($LASTEXITCODE -ne 0) { throw "tauri signer sign failed with exit code $LASTEXITCODE" }
-            }
+            if (-not $nsis) { throw "NSIS installer not found for Tauri updater re-signing" }
+            Write-Host "Regenerating Tauri updater signature (.sig) for Authenticode-signed $($nsis.Name)..."
+            node app/ui/node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "$env:REL_VER" "$($nsis.FullName)"
+            if ($LASTEXITCODE -ne 0) { throw "tauri signer sign failed with exit code $LASTEXITCODE" }
           }
-
-      - name: Package Portable, MSIX (dev self-signed), and QEMU runtime
-        shell: pwsh
-        env:
-          REL_VER: ${{ steps.ver.outputs.ver }}
-          REL_VER4: ${{ steps.ver.outputs.ver4 }}
-        run: |
-          cargo run -p xtask -- package-portable --version "$env:REL_VER"
-          cargo run -p xtask -- package-msix --version "$env:REL_VER4" --self-sign-dev
-          cargo run -p xtask -- package-qemu-runtime
 
       - name: Stage release assets, updater latest.json, and SHA256SUMS.txt
         shell: pwsh
@@ -184,20 +488,27 @@ jobs:
           IS_PRERELEASE: ${{ steps.ver.outputs.is_prerelease }}
           REPO: ${{ github.repository }}
         run: |
+          $ErrorActionPreference = "Stop"
           $ver = $env:REL_VER
           $tag = $env:REL_TAG
           $isPrerelease = $env:IS_PRERELEASE -eq "true"
           $repo = $env:REPO
           $stage = "dist-release"
+          Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
           $nsis = Get-Item "app/src-tauri/target/release/bundle/nsis/Tinsley-VM_*_x64-setup.exe" | Select-Object -First 1
+          if (-not $nsis) { throw "NSIS installer not found for staging" }
           $portable = Get-Item "target/bundle/portable/Tinsley-VM_v${ver}_x64-portable.zip"
-          $msix = Get-Item "target/bundle/msix/Tinsley-VM_${ver}_x64.msix"
+          $msixPath = "target/bundle/msix/Tinsley-VM_${ver}_x64.msix"
           $qemu = Get-Item "target/bundle/qemu-windows-amd64-*.zip" | Select-Object -First 1
+          if (-not $qemu) { throw "QEMU runtime zip not found for staging" }
           $manifest = Get-Item "images-manifest.json"
 
-          $files = @($nsis, $portable, $msix, $qemu, $manifest)
+          $files = @($nsis, $portable, $qemu, $manifest)
+          if (Test-Path $msixPath) {
+            $files += (Get-Item $msixPath)
+          }
           $sigPath = "$($nsis.FullName).sig"
           if ((Test-Path $sigPath) -and (-not $isPrerelease)) {
             $sigItem = Get-Item $sigPath
@@ -236,6 +547,11 @@ jobs:
           name: tinsley-vm-${{ steps.ver.outputs.tag }}-windows-x64
           path: dist-release/*
           if-no-files-found: error
+
+      - name: Attest build provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist-release/*
 
       - name: Publish GitHub Release
         shell: pwsh
