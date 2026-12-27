@@ -5,7 +5,9 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::arch::{CoreError, CoreResult};
+#[cfg(windows)]
+use crate::arch::CoreError;
+use crate::arch::CoreResult;
 use crate::paths::AppPaths;
 
 /// Prefix for per-data-dir Windows Named Mutex identifiers preventing concurrent VM/disk corruption.

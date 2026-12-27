@@ -81,7 +81,7 @@ pub const EMBEDDED_AGENT_SERVICE: &str =
 
 /// Revision stamped into `/var/lib/tinsley/agent-rev` so already-provisioned VMs
 /// can seamlessly hot-sync updated embedded agent files on boot without re-provisioning.
-pub const EMBEDDED_AGENT_REV: &str = "0.3.0-r11";
+pub const EMBEDDED_AGENT_REV: &str = "0.3.0-r12";
 
 /// Crafted offline-safe `~/.zshrc` written to `/etc/skel/.zshrc`, `/root/.zshrc`, and user home.
 pub const DEFAULT_ZSHRC_CONTENT: &str = r#"# >>> tinsley-vm-zshrc v1
@@ -890,7 +890,7 @@ dnf install -y epel-release || true
         }
         DistroId::Fedora42 => {
             r##"BEST_MIRROR=$(probe_fastest_mirror "" "/releases/42/Everything/x86_64/os/repodata/repomd.xml" \
-  "https://mirrors.tuna.tsinghua.edu.cn/fedora" "https://mirrors.ustc.edu.cn/fedora" "https://mirrors.aliyun.com/fedora")
+  "https://mirrors.aliyun.com/fedora" "https://archives.fedoraproject.org/pub/archive/fedora/linux")
 if [ -n "$BEST_MIRROR" ]; then
   python3 - "$BEST_MIRROR" <<'PY'
 import os, re, sys
@@ -951,6 +951,13 @@ APT_PROV_OPTS=(-y --no-install-recommends -o Dpkg::Options::=--force-confdef -o 
 echo "wireshark-common wireshark-common/install-setuid boolean true" | debconf-set-selections || true
 apt-get update
 apt-get install "${{APT_PROV_OPTS[@]}}" python3 python3-aiohttp openssh-server curl ca-certificates cloud-guest-utils e2fsprogs parted zsh
+if [ ! -d /sys/firmware/qemu_fw_cfg ] && ! modprobe qemu_fw_cfg 2>/dev/null; then
+  KREL=$(uname -r)
+  apt-get install "${{APT_PROV_OPTS[@]}}" "linux-modules-extra-${{KREL}}" || \
+    apt-get install "${{APT_PROV_OPTS[@]}}" linux-image-generic || true
+  depmod -a || true
+  modprobe qemu_fw_cfg || true
+fi
 for P in zsh-autosuggestions zsh-syntax-highlighting fzf; do
   apt-get install "${{APT_PROV_OPTS[@]}}" "$P" || true
 done
@@ -987,6 +994,12 @@ grep -q '^timeout=' /etc/dnf/dnf.conf 2>/dev/null || echo 'timeout=20' >> /etc/d
 grep -q '^retries=' /etc/dnf/dnf.conf 2>/dev/null || echo 'retries=3' >> /etc/dnf/dnf.conf
 dnf makecache
 dnf install -y --allowerasing python3 python3-pip openssh-server ca-certificates cloud-utils-growpart e2fsprogs xfsprogs parted zsh
+if [ ! -d /sys/firmware/qemu_fw_cfg ] && ! modprobe qemu_fw_cfg 2>/dev/null; then
+  KREL=$(uname -r)
+  dnf install -y "kernel-modules-${{KREL}}" || dnf install -y kernel-modules || true
+  depmod -a || true
+  modprobe qemu_fw_cfg || true
+fi
 for P in zsh-autosuggestions zsh-syntax-highlighting fzf; do
   dnf install -y --allowerasing "$P" || true
 done
@@ -1164,7 +1177,7 @@ if [ -n "$ZSH_BIN" ]; then
 fi
 chown -R "${{TINSLEY_USER}}:${{TINSLEY_USER}}" "/home/${{TINSLEY_USER}}" || true
 if command -v restorecon >/dev/null 2>&1; then
-  restorecon -RF "/home/${{TINSLEY_USER}}" || true
+  restorecon -RF /etc/systemd/system/tinsley-agent.service /opt/tinsley-agent /var/lib/tinsley "/home/${{TINSLEY_USER}}" || true
 fi
 
 report_progress 6 6 "finalize" "Configuring fast fw_cfg boot"
@@ -1392,6 +1405,7 @@ mod tests {
             assert!(script.contains("http://10.0.2.2:7890"));
             assert!(script.contains("tinsley-agent.service"));
             assert!(script.contains("ConditionPathExists=!/sys/firmware/qemu_fw_cfg"));
+            assert!(EMBEDDED_AGENT_SERVICE.contains("Wants=systemd-modules-load.service"));
             assert!(script.contains("cloud-init-network"));
             assert!(script.contains("-r 0-2097151"));
             assert!(script.contains("speed_download"));
@@ -1400,6 +1414,17 @@ mod tests {
                 assert!(script.contains("--force-unsafe-io"));
                 assert!(script.contains("fonts-wqy-microhei"));
                 assert!(!script.contains("fonts-noto-cjk"));
+                assert!(script.contains("linux-modules-extra-"));
+                assert!(script.contains("depmod -a"));
+            } else {
+                assert!(script.contains("kernel-modules-"));
+                assert!(script.contains("depmod -a"));
+            }
+            if distro == DistroId::Fedora42 {
+                assert!(script.contains("mirrors.aliyun.com/fedora"));
+                assert!(script.contains("archives.fedoraproject.org/pub/archive/fedora/linux"));
+                assert!(!script.contains("mirrors.tuna.tsinghua.edu.cn/fedora"));
+                assert!(!script.contains("mirrors.ustc.edu.cn/fedora"));
             }
             assert!(!script.contains("cloud-init clean"));
             assert!(script.contains("systemctl mask \"$unit\""));

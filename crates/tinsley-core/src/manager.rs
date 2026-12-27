@@ -1301,27 +1301,45 @@ impl VmManager {
         let prov_base_disk = paths.instance_provisioned_base_disk(&instance_id);
         let home_disk = paths.instance_home_disk(&instance_id);
         let serial_log = paths.instance_serial_log_file(&instance_id);
+        let qemu_stderr_log = inst_dir.join("qemu-provision-stderr.log");
         let pid_file = paths.instance_qemu_pid_file(&instance_id);
 
         struct FailedProvisionDirCleanup<'a> {
             dir: &'a Path,
             serial_log: &'a Path,
+            stderr_log: &'a Path,
             last_log_dest: PathBuf,
             active: bool,
         }
         impl Drop for FailedProvisionDirCleanup<'_> {
             fn drop(&mut self) {
                 if self.active {
+                    let mut combined = String::new();
                     if self.serial_log.is_file()
                         && let Ok(tail) = read_tail_sanitized(self.serial_log, 256 * 1024)
                     {
                         let cleaned = strip_ansi_and_control(&tail);
                         if !cleaned.is_empty() {
-                            if let Some(parent) = self.last_log_dest.parent() {
-                                let _ = fs::create_dir_all(parent);
-                            }
-                            let _ = fs::write(&self.last_log_dest, cleaned);
+                            combined.push_str(&cleaned);
                         }
+                    }
+                    if self.stderr_log.is_file()
+                        && let Ok(tail) = read_tail_sanitized(self.stderr_log, 64 * 1024)
+                    {
+                        let cleaned = strip_ansi_and_control(&tail).trim().to_string();
+                        if !cleaned.is_empty() {
+                            if !combined.is_empty() {
+                                combined.push('\n');
+                            }
+                            combined.push_str("--- qemu stderr ---\n");
+                            combined.push_str(&cleaned);
+                        }
+                    }
+                    if !combined.is_empty() {
+                        if let Some(parent) = self.last_log_dest.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&self.last_log_dest, combined);
                     }
                     let _ = fs::remove_dir_all(self.dir);
                 }
@@ -1330,6 +1348,7 @@ impl VmManager {
         let mut cleanup_guard = FailedProvisionDirCleanup {
             dir: &inst_dir,
             serial_log: &serial_log,
+            stderr_log: &qemu_stderr_log,
             last_log_dest: paths.last_provision_log_file(),
             active: true,
         };
@@ -1410,11 +1429,14 @@ impl VmManager {
         };
         let args = build_nocloud_qemu_args(&nocloud_cfg);
 
+        let stderr_stdio = fs::File::create(&qemu_stderr_log)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
         let mut cmd = TokioCommand::new(&qemu_bin);
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(stderr_stdio);
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1532,16 +1554,46 @@ impl VmManager {
                         lines: final_serial_lines,
                     });
                 }
+                let qemu_stderr_snippet = if qemu_stderr_log.is_file()
+                    && let Ok(tail) = read_tail_sanitized(&qemu_stderr_log, 64 * 1024)
+                {
+                    let cleaned = strip_ansi_and_control(&tail);
+                    let lines: Vec<String> = cleaned
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect();
+                    if lines.is_empty() {
+                        String::new()
+                    } else {
+                        let joined = lines.join(" | ");
+                        on_log(ProvisionLogChunk {
+                            instance_id: instance_id.clone(),
+                            source: "qemu".into(),
+                            lines,
+                        });
+                        let char_count = joined.chars().count();
+                        let clipped: String = if char_count > 400 {
+                            joined.chars().skip(char_count - 400).collect()
+                        } else {
+                            joined
+                        };
+                        format!("; qemu stderr: {clipped}")
+                    }
+                } else {
+                    String::new()
+                };
                 let _ = shutdown_tx.send(());
                 let _ = fs::remove_file(&pid_file);
                 if !status.success() {
                     return Err(CoreError::QemuProcessError(format!(
-                        "cloud provisioning QEMU exited with status {status}"
+                        "cloud provisioning QEMU exited with status {status}{qemu_stderr_snippet}"
                     )));
                 }
                 if !saw_done {
                     return Err(CoreError::QemuProcessError(format!(
-                        "cloud provisioning did not complete (`done` event not received; check {})",
+                        "cloud provisioning did not complete (`done` event not received; check {}){qemu_stderr_snippet}",
                         paths.last_provision_log_file().display()
                     )));
                 }
@@ -1612,6 +1664,7 @@ impl VmManager {
         let rt_path = paths.instance_runtime_state_file(&instance_id);
         atomic_write_json(&rt_path, &rt)?;
         restrict_file_to_current_user(&rt_path);
+        let _ = fs::remove_file(&qemu_stderr_log);
         cleanup_guard.active = false;
         let _ = fs::remove_file(paths.last_provision_log_file());
         on_log(ProvisionLogChunk {

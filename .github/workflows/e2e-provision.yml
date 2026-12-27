@@ -61,7 +61,9 @@ jobs:
       - name: Install QEMU & KVM utilities
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils xz-utils
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils xz-utils
+          qemu-system-x86_64 --version
+          lscpu | head -n 20 || true
           if [ -e /dev/kvm ]; then
             sudo chmod 666 /dev/kvm
             ls -la /dev/kvm
