@@ -1307,6 +1307,7 @@ fn cmd_package_msix(
     if pfx.is_some() || cert_sha1.is_some() || self_sign_dev {
         let signtool = find_windows_sdk_tool("signtool.exe")?;
         let mut args: Vec<String> = vec!["sign".into(), "/fd".into(), "SHA256".into()];
+        let mut ephemeral_pfx: Option<PathBuf> = None;
         if let Some(pfx_path) = pfx {
             args.push("/f".into());
             args.push(pfx_path.to_string_lossy().into_owned());
@@ -1319,33 +1320,99 @@ fn cmd_package_msix(
             args.push(sha1.to_string());
         } else if self_sign_dev {
             let cer_out = out_dir.join("tinsley-dev.cer");
+            let pfx_tmp = out_dir.join(format!(".tinsley-dev-{}.pfx", std::process::id()));
+            let nonce = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let ephemeral_pwd = hex::encode(Sha256::digest(
+                format!("tinsley-dev-{nonce}-{}", std::process::id()).as_bytes(),
+            ));
+            ephemeral_pfx = Some(pfx_tmp.clone());
+
             const PS_SCRIPT: &str = "\
-                $pub = $env:TINSLEY_CERT_PUB; $cer = $env:TINSLEY_CERT_OUT; \
-                $c = Get-ChildItem 'Cert:\\CurrentUser\\My' | Where-Object { $_.Subject -eq $pub -and $_.FriendlyName -eq 'Tinsley-VM Dev' } | Select-Object -First 1; \
-                if (-not $c) { $c = New-SelfSignedCertificate -Type Custom -Subject $pub -KeyUsage DigitalSignature -FriendlyName 'Tinsley-VM Dev' -CertStoreLocation 'Cert:\\CurrentUser\\My' -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3','2.5.29.19={text}') }; \
-                Export-Certificate -Cert $c -FilePath $cer -Force | Out-Null; \
-                $c.Thumbprint";
-            let ps_out = Command::new("powershell")
+                $ErrorActionPreference = 'Stop'; \
+                $pub = $env:TINSLEY_CERT_PUB; \
+                $cer = $env:TINSLEY_CERT_OUT; \
+                $pfxOut = $env:TINSLEY_CERT_PFX_OUT; \
+                $pfxPwd = $env:TINSLEY_CERT_PFX_PWD; \
+                if ([string]::IsNullOrWhiteSpace($pub)) { throw 'TINSLEY_CERT_PUB is empty' }; \
+                $rsa = [System.Security.Cryptography.RSA]::Create(2048); \
+                $cert = $null; \
+                try { \
+                  $dn = New-Object System.Security.Cryptography.X509Certificates.X500DistinguishedName($pub); \
+                  $req = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest($dn, $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, [System.Security.Cryptography.RSASignaturePadding]::Pkcs1); \
+                  $req.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension($false, $false, 0, $false))); \
+                  $req.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509KeyUsageExtension([System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature, $true))); \
+                  $oids = New-Object System.Security.Cryptography.OidCollection; \
+                  [void]$oids.Add((New-Object System.Security.Cryptography.Oid('1.3.6.1.5.5.7.3.3'))); \
+                  $req.CertificateExtensions.Add((New-Object System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension($oids, $false))); \
+                  $now = [DateTimeOffset]::UtcNow; \
+                  $cert = $req.CreateSelfSigned($now.AddMinutes(-5), $now.AddYears(3)); \
+                  [System.IO.File]::WriteAllBytes($cer, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)); \
+                  [System.IO.File]::WriteAllBytes($pfxOut, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $pfxPwd)); \
+                  Write-Output $cert.Thumbprint \
+                } finally { \
+                  if ($null -ne $cert) { $cert.Dispose() }; \
+                  if ($null -ne $rsa) { $rsa.Dispose() } \
+                }";
+
+            let ps_res = Command::new("powershell")
                 .env("TINSLEY_CERT_PUB", publisher)
                 .env("TINSLEY_CERT_OUT", &cer_out)
+                .env("TINSLEY_CERT_PFX_OUT", &pfx_tmp)
+                .env("TINSLEY_CERT_PFX_PWD", &ephemeral_pwd)
                 .args(["-NoProfile", "-Command", PS_SCRIPT])
-                .output()?;
+                .output();
+            let ps_out = match ps_res {
+                Ok(out) => out,
+                Err(e) => {
+                    let _ = fs::remove_file(&pfx_tmp);
+                    return Err(e).context("failed to execute powershell for dev cert generation");
+                }
+            };
             if !ps_out.status.success() {
+                let _ = fs::remove_file(&pfx_tmp);
                 bail!(
-                    "Self-signed dev certificate creation/export failed: {}",
-                    String::from_utf8_lossy(&ps_out.stderr)
+                    "Self-signed dev certificate creation/export failed (stdout={}, stderr={})",
+                    String::from_utf8_lossy(&ps_out.stdout).trim(),
+                    String::from_utf8_lossy(&ps_out.stderr).trim()
                 );
             }
             let thumbprint = String::from_utf8_lossy(&ps_out.stdout).trim().to_string();
-            println!("Exported dev cert: {}", cer_out.display());
-            args.push("/sha1".into());
-            args.push(thumbprint);
+            if thumbprint.len() != 40 || !thumbprint.chars().all(|c| c.is_ascii_hexdigit()) {
+                let _ = fs::remove_file(&pfx_tmp);
+                bail!(
+                    "Self-signed dev certificate returned invalid thumbprint: {thumbprint:?} (stderr={})",
+                    String::from_utf8_lossy(&ps_out.stderr).trim()
+                );
+            }
+            if !cer_out.is_file() || !pfx_tmp.is_file() {
+                let _ = fs::remove_file(&pfx_tmp);
+                bail!(
+                    "Self-signed dev certificate output missing (cer_exists={}, pfx_exists={})",
+                    cer_out.is_file(),
+                    pfx_tmp.is_file()
+                );
+            }
+            println!(
+                "Exported dev cert: {} (thumbprint={thumbprint})",
+                cer_out.display()
+            );
+            args.push("/f".into());
+            args.push(pfx_tmp.to_string_lossy().into_owned());
+            args.push("/p".into());
+            args.push(ephemeral_pwd);
         }
         args.push(msix_path.to_string_lossy().into_owned());
-        let sign_status = Command::new(&signtool)
+        let sign_res = Command::new(&signtool)
             .args(&args)
             .status()
-            .context("failed to execute signtool.exe")?;
+            .context("failed to execute signtool.exe");
+        if let Some(ref pfx_tmp) = ephemeral_pfx {
+            let _ = fs::remove_file(pfx_tmp);
+        }
+        let sign_status = sign_res?;
         if !sign_status.success() {
             bail!("signtool.exe sign failed with status {sign_status}");
         }
