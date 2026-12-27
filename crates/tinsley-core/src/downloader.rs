@@ -66,6 +66,8 @@ pub struct ImageManifestEntry {
     pub sha256: String,
     #[serde(default, alias = "checksum_url")]
     pub checksum_url: Option<String>,
+    #[serde(default, alias = "checksum_mirrors")]
+    pub checksum_mirrors: Vec<String>,
     #[serde(default, alias = "checksum_filename")]
     pub checksum_filename: Option<String>,
     #[serde(default)]
@@ -355,6 +357,10 @@ fn validate_single_filename(raw: &str) -> CoreResult<String> {
     }
 }
 
+/// Explicit HTTP `User-Agent` sent on manifest checksum fetches and image downloads.
+/// Some upstream origins (e.g. `cloud.centos.org`) reject empty User-Agent requests with 403/502.
+pub const DOWNLOAD_USER_AGENT: &str = concat!("Tinsley-VM/", env!("CARGO_PKG_VERSION"));
+
 /// Build an HTTP client that NEVER silently inherits ambient/system proxy settings.
 /// When `proxy_port` is `None`, all requests connect directly; when `Some(port)`, all
 /// requests route explicitly through `http://127.0.0.1:<port>`.
@@ -364,7 +370,9 @@ pub fn build_download_http_client(
     read_timeout: Option<Duration>,
     total_timeout: Option<Duration>,
 ) -> CoreResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().no_proxy();
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .user_agent(DOWNLOAD_USER_AGENT);
     if let Some(t) = connect_timeout {
         builder = builder.connect_timeout(t);
     }
@@ -505,12 +513,25 @@ pub async fn resolve_entry_checksum_with_proxy(
     if is_real_hash_for(&entry.sha256, alg) {
         return Ok((entry.checksum_filename.clone(), entry.sha256.clone()));
     }
-    let Some(ref sums_url) = entry.checksum_url else {
+    let mut candidate_urls: Vec<&str> = Vec::new();
+    if let Some(ref primary) = entry.checksum_url {
+        let trimmed = primary.trim();
+        if !trimmed.is_empty() && !candidate_urls.contains(&trimmed) {
+            candidate_urls.push(trimmed);
+        }
+    }
+    for mirror in &entry.checksum_mirrors {
+        let trimmed = mirror.trim();
+        if !trimmed.is_empty() && !candidate_urls.contains(&trimmed) {
+            candidate_urls.push(trimmed);
+        }
+    }
+    if candidate_urls.is_empty() {
         return Err(CoreError::DownloadError(format!(
             "manifest entry `{}` has neither a static digest nor a checksumUrl",
             entry.id
         )));
-    };
+    }
     let pattern = entry
         .checksum_filename
         .as_deref()
@@ -521,27 +542,37 @@ pub async fn resolve_entry_checksum_with_proxy(
         None,
         Some(Duration::from_secs(20)),
     )?;
-    let body = client
-        .get(sums_url)
-        .send()
-        .await
-        .map_err(|e| {
-            CoreError::DownloadError(format!("failed to fetch checksum from {sums_url}: {e}"))
-        })?
-        .error_for_status()
-        .map_err(|e| {
-            CoreError::DownloadError(format!("checksum endpoint error for {sums_url}: {e}"))
-        })?
-        .text()
-        .await
-        .map_err(|e| CoreError::DownloadError(format!("failed to read checksum body: {e}")))?;
-
-    let (resolved_name, hash) = parse_checksum_file(&body, pattern, alg).ok_or_else(|| {
-        CoreError::DownloadError(format!(
-            "checksum entry matching `{pattern}` ({alg}) not found at {sums_url}"
-        ))
-    })?;
-    Ok((Some(resolved_name), hash))
+    let mut last_err = String::new();
+    for sums_url in candidate_urls {
+        for attempt in 1..=2 {
+            let fetch_res = async {
+                let body = client
+                    .get(sums_url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("failed to fetch checksum from {sums_url}: {e}"))?
+                    .error_for_status()
+                    .map_err(|e| format!("checksum endpoint error for {sums_url}: {e}"))?
+                    .text()
+                    .await
+                    .map_err(|e| format!("failed to read checksum body from {sums_url}: {e}"))?;
+                parse_checksum_file(&body, pattern, alg).ok_or_else(|| {
+                    format!("checksum entry matching `{pattern}` ({alg}) not found at {sums_url}")
+                })
+            }
+            .await;
+            match fetch_res {
+                Ok((resolved_name, hash)) => return Ok((Some(resolved_name), hash)),
+                Err(err) => {
+                    last_err = err;
+                    if attempt == 1 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+    }
+    Err(CoreError::DownloadError(last_err))
 }
 
 /// Concurrently probe mirrors using HTTP `Range: bytes=0-65535` to measure TTFB latency (direct).
@@ -559,6 +590,7 @@ pub async fn probe_mirrors_with_proxy(
         .unwrap_or_else(|_| {
             reqwest::Client::builder()
                 .no_proxy()
+                .user_agent(DOWNLOAD_USER_AGENT)
                 .build()
                 .unwrap_or_default()
         });
@@ -643,7 +675,7 @@ where
     // Resolve expected digest (either static in manifest or fetched dynamically from official HTTPS checksumUrl).
     let (resolved_remote_name, expected_digest) = if is_real_hash_for(&entry.sha256, alg) {
         (entry.checksum_filename.clone(), entry.sha256.clone())
-    } else if entry.checksum_url.is_some() {
+    } else if entry.checksum_url.is_some() || !entry.checksum_mirrors.is_empty() {
         match resolve_entry_checksum_with_proxy(entry, proxy_port).await {
             Ok((name, hash)) => (name, hash),
             Err(err) => {
@@ -1477,6 +1509,7 @@ mod tests {
             algorithm: "SHA256".into(),
             sha256: expected_sha.clone(),
             checksum_url: None,
+            checksum_mirrors: vec![],
             checksum_filename: None,
             status: None,
             mirrors: vec![
@@ -1542,6 +1575,7 @@ mod tests {
             algorithm: "SHA256".into(),
             sha256: "0".repeat(64),
             checksum_url: None,
+            checksum_mirrors: vec![],
             checksum_filename: None,
             status: None,
             mirrors: vec![MirrorSource {
@@ -1586,6 +1620,7 @@ mod tests {
                     algorithm: "SHA256".into(),
                     sha256: String::new(),
                     checksum_url: None,
+                    checksum_mirrors: vec![],
                     checksum_filename: None,
                     status: Some("deprecated".into()),
                     mirrors: vec![],
@@ -1604,6 +1639,7 @@ mod tests {
                     algorithm: "SHA256".into(),
                     sha256: String::new(),
                     checksum_url: None,
+                    checksum_mirrors: vec![],
                     checksum_filename: None,
                     status: Some("ready".into()),
                     mirrors: vec![],
@@ -1649,6 +1685,7 @@ mod tests {
             algorithm: "SHA256".into(),
             sha256: expected_sha,
             checksum_url: None,
+            checksum_mirrors: vec![],
             checksum_filename: None,
             status: None,
             mirrors: vec![
@@ -1766,5 +1803,106 @@ mod tests {
                 .is_ok()
         );
         assert!(build_download_http_client(Some(0), None, None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn download_http_client_sends_tinsley_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            req
+        });
+        let client =
+            build_download_http_client(None, Some(Duration::from_secs(5)), None, None).unwrap();
+        let resp = client
+            .get(format!("http://{addr}/probe"))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+        let raw_req = server.await.unwrap().to_ascii_lowercase();
+        let expected = format!("user-agent: {}", DOWNLOAD_USER_AGENT.to_ascii_lowercase());
+        assert!(
+            raw_req.contains(&expected),
+            "expected `{expected}` in request headers:\n{raw_req}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_entry_checksum_fails_over_to_checksum_mirror() {
+        let sha_a = "a".repeat(64);
+        let good_body =
+            format!("SHA256 (Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2) = {sha_a}\n");
+        let listener_404 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_404 = listener_404.local_addr().unwrap();
+        let srv_404 = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener_404.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+                    )
+                    .await;
+            }
+        });
+        let listener_ok = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ok = listener_ok.local_addr().unwrap();
+        let body_clone = good_body.clone();
+        let srv_ok = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener_ok.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body_clone.len(),
+                    body_clone
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let entry = ImageManifestEntry {
+            id: "fedora42-cloud".into(),
+            distro: Some(DistroId::Fedora42),
+            kind: "cloud".into(),
+            variant: ImageTier::Base,
+            version: "42-1.1".into(),
+            filename: "fedora42-cloud-amd64.qcow2".into(),
+            description: "test".into(),
+            backing_file: None,
+            archive_format: None,
+            size_bytes: 0,
+            algorithm: "SHA256".into(),
+            sha256: String::new(),
+            checksum_url: Some(format!("http://{addr_404}/CHECKSUM")),
+            checksum_mirrors: vec![format!("http://{addr_ok}/CHECKSUM")],
+            checksum_filename: Some("Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2".into()),
+            status: Some("ready".into()),
+            mirrors: vec![],
+        };
+
+        let (name, hash) = resolve_entry_checksum(&entry).await.unwrap();
+        assert_eq!(
+            name.as_deref(),
+            Some("Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2")
+        );
+        assert_eq!(hash, sha_a);
+
+        srv_404.abort();
+        srv_ok.abort();
     }
 }

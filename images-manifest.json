@@ -1,7 +1,7 @@
 {
   "schemaVersion": 2,
   "channel": "stable",
-  "updatedAt": "2026-12-15T00:00:00Z",
+  "updatedAt": "2026-12-27T00:00:00Z",
   "images": [
     {
       "id": "debian13-base",
@@ -179,27 +179,24 @@
       "sizeBytes": 540000000,
       "algorithm": "SHA256",
       "sha256": "",
-      "checksumUrl": "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Cloud/x86_64/images/Fedora-Cloud-42-1.1-x86_64-CHECKSUM",
+      "checksumUrl": "https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/42/Cloud/x86_64/images/Fedora-Cloud-42-1.1-x86_64-CHECKSUM",
+      "checksumMirrors": [
+        "https://mirrors.aliyun.com/fedora/releases/42/Cloud/x86_64/images/Fedora-Cloud-42-1.1-x86_64-CHECKSUM"
+      ],
       "checksumFilename": "Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2",
       "status": "ready",
       "mirrors": [
         {
-          "name": "tuna",
+          "name": "aliyun",
           "priority": 1,
           "region": "cn",
-          "url": "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/42/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2"
+          "url": "https://mirrors.aliyun.com/fedora/releases/42/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2"
         },
         {
-          "name": "ustc",
+          "name": "fedora-archive",
           "priority": 2,
-          "region": "cn",
-          "url": "https://mirrors.ustc.edu.cn/fedora/releases/42/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2"
-        },
-        {
-          "name": "fedora-official",
-          "priority": 3,
           "region": "global",
-          "url": "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2"
+          "url": "https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/42/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-42-1.1.x86_64.qcow2"
         }
       ]
     },

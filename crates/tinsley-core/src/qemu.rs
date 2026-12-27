@@ -73,6 +73,32 @@ fn configure_no_window(cmd: &mut Command) {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_linux_qemu_cpu_model(accel: AccelMode, kvm_available: bool) -> &'static str {
+    if kvm_available && matches!(accel, AccelMode::Whpx | AccelMode::Auto) {
+        "host"
+    } else {
+        "max"
+    }
+}
+
+fn select_qemu_cpu_model(accel: AccelMode) -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        let kvm_available = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/kvm")
+            .is_ok();
+        select_linux_qemu_cpu_model(accel, kvm_available)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = accel;
+        "max"
+    }
+}
+
 /// Build the deterministic QEMU CLI argument vector strictly matching `plan.md` §7.1.
 pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
     let mut args = vec![
@@ -112,7 +138,7 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
 
     args.extend([
         "-cpu".to_string(),
-        "max".to_string(),
+        select_qemu_cpu_model(spec.accel).to_string(),
         "-smp".to_string(),
         spec.vcpus.to_string(),
         "-m".to_string(),
@@ -301,7 +327,7 @@ pub fn build_nocloud_qemu_args(cfg: &NoCloudBootConfig<'_>) -> Vec<String> {
 
     args.extend([
         "-cpu".to_string(),
-        "max".to_string(),
+        select_qemu_cpu_model(cfg.accel).to_string(),
         "-smp".to_string(),
         cfg.vcpus.to_string(),
         "-m".to_string(),
@@ -961,5 +987,13 @@ mod tests {
                 .iter()
                 .any(|a| a == "virtio-net-pci,netdev=net1,mac=52:54:01:de:ad:be")
         );
+    }
+
+    #[test]
+    fn linux_qemu_cpu_model_prefers_host_when_kvm_is_available() {
+        assert_eq!(select_linux_qemu_cpu_model(AccelMode::Whpx, true), "host");
+        assert_eq!(select_linux_qemu_cpu_model(AccelMode::Auto, true), "host");
+        assert_eq!(select_linux_qemu_cpu_model(AccelMode::Whpx, false), "max");
+        assert_eq!(select_linux_qemu_cpu_model(AccelMode::Tcg, true), "max");
     }
 }
