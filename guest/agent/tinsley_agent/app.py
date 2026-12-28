@@ -57,7 +57,7 @@ KEY_MIRROR_PROBE = web.AppKey("mirror_probe_fn", Any)
 KEY_READY = web.AppKey("ready", bool)
 KEY_BG_TASKS = web.AppKey("bg_tasks", set)
 KEY_PTYS = web.AppKey("active_ptys", set)
-KEY_SHELL_LOCK = web.AppKey("shell_setup_lock", asyncio.Lock)
+KEY_SHELL_LOCK = web.AppKey("shell_setup_lock", Any)
 MAX_EXEC_OUTPUT_BYTES = 1024 * 1024
 
 
@@ -118,7 +118,7 @@ def create_app(
     app[KEY_READY] = not run_bootstrap
     app[KEY_BG_TASKS] = set()
     app[KEY_PTYS] = set()
-    app[KEY_SHELL_LOCK] = asyncio.Lock()
+    app[KEY_SHELL_LOCK] = None
 
     channel_enabled = run_bootstrap if enable_channel is None else enable_channel
 
@@ -744,7 +744,10 @@ async def handle_set_root_password(request: web.Request) -> web.Response:
 
 async def handle_setup_zsh(request: web.Request) -> web.Response:
     cfg: RuntimeConfig = request.app[KEY_CFG]
-    lock: asyncio.Lock = request.app[KEY_SHELL_LOCK]
+    lock: asyncio.Lock | None = request.app[KEY_SHELL_LOCK]
+    if lock is None:
+        lock = asyncio.Lock()
+        request.app[KEY_SHELL_LOCK] = lock
     async with lock:
         result = await setup_zsh_shell(cfg)
     status = 200 if result.get("ok") else 500

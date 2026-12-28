@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
 
@@ -57,7 +57,7 @@ DISTRO_PROBE_SUFFIX: dict[str, str] = {
     "fedora42": "/releases/42/Everything/x86_64/os/repodata/repomd.xml",
 }
 
-ProbeFn = Callable[[str, str], Awaitable[float | None]]
+ProbeFn = Callable[[str, str], Awaitable[Optional[float]]]
 
 
 async def _default_probe(

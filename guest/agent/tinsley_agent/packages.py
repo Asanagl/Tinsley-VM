@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import shutil
+import weakref
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -13,7 +14,18 @@ from .bootstrap import configure_desktop_credentials
 from .config import RuntimeConfig, detect_os_release
 
 CommandRunner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
-_INSTALL_LOCK = asyncio.Lock()
+_INSTALL_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_install_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _INSTALL_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _INSTALL_LOCKS[loop] = lock
+    return lock
 
 
 async def _default_run_cmd(cmd: list[str]) -> tuple[int, str, str]:
@@ -195,7 +207,7 @@ async def search_packages(
             and run_cmd is _default_run_cmd
             and not _has_apt_package_lists()
         ):
-            async with _INSTALL_LOCK:
+            async with _get_install_lock():
                 if not _has_apt_package_lists():
                     await run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"])
         rc, out, _ = await run_cmd(["apt-cache", "search", "--", q])
@@ -207,7 +219,7 @@ async def search_packages(
             and run_cmd is _default_run_cmd
             and not _has_apt_package_lists()
         ):
-            async with _INSTALL_LOCK:
+            async with _get_install_lock():
                 if not _has_apt_package_lists():
                     await run_cmd(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update"])
             rc2, out2, _ = await run_cmd(["apt-cache", "search", "--", q])
@@ -655,7 +667,7 @@ async def install_toolkits(
     if not kits and not custom_pkgs:
         raise ValueError("At least one toolkit ID or package name is required")
 
-    async with _INSTALL_LOCK:
+    async with _get_install_lock():
         return await _install_toolkits_locked(
             toolkit_ids=kits,
             custom_packages=custom_pkgs,
