@@ -672,7 +672,7 @@ class DesktopManager:
         vnc_password: str | None = None,
         home_root: Path | None = None,
     ) -> None:
-        self._lock = asyncio.Lock()
+        self._lock: asyncio.Lock | None = None
         self._run_cmd = run_cmd
         self._port_probe = port_probe
         self._spawn_websockify = spawn_websockify
@@ -701,9 +701,14 @@ class DesktopManager:
             return await self._port_probe(self.state.rdp_port)
         return False
 
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
+
     async def refresh_status(self) -> DesktopState:
         """Verify live process/port liveness and reconcile state if crashed."""
-        if self._lock.locked():
+        if self._lock is not None and self._lock.locked():
             return self.state
         if self.state.status == "running" and not await self.is_live():
             self.state.status = "stopped"
@@ -716,7 +721,7 @@ class DesktopManager:
         if normalized == "none":
             return await self.stop()
 
-        async with self._lock:
+        async with self._get_lock():
             if (
                 self.state.status == "running"
                 and self.state.mode == normalized
@@ -744,7 +749,7 @@ class DesktopManager:
 
     async def stop(self) -> DesktopState:
         """Stop all desktop sessions and release memory."""
-        async with self._lock:
+        async with self._get_lock():
             await self._stop_unlocked()
             self.state.mode = "none"
             self.state.status = "stopped"

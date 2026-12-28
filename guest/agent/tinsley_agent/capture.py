@@ -71,8 +71,13 @@ class CaptureManager:
         self._spawn_fn = spawn_fn
         self._sys_net_root = sys_net_root
         self._guest_username = (guest_username or "tinsley").strip() or "tinsley"
-        self._lock = asyncio.Lock()
+        self._lock: asyncio.Lock | None = None
         self._active: CaptureSession | None = None
+
+    def _get_lock(self) -> asyncio.Lock:
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        return self._lock
 
     def status(self) -> dict[str, Any]:
         if self._active is None:
@@ -93,7 +98,7 @@ class CaptureManager:
         interface: str | None = None,
         bpf_filter: str | None = None,
     ) -> dict[str, Any]:
-        async with self._lock:
+        async with self._get_lock():
             if self._active is not None and self._active.process.returncode is None:
                 raise RuntimeError("A packet capture is already active")
             self._active = None
@@ -158,7 +163,7 @@ class CaptureManager:
             }
 
     async def stop(self) -> dict[str, Any]:
-        async with self._lock:
+        async with self._get_lock():
             if self._active is None:
                 return {"status": "idle", "file_path": None, "size_bytes": 0}
 

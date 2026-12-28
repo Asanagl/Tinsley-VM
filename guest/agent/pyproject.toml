@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "tinsley-agent"
 version = "0.3.0"
 description = "Guest Linux control plane agent for Tinsley-VM"
-requires-python = ">=3.11"
+requires-python = ">=3.9"
 dependencies = [
     "aiohttp>=3.9,<4.0",
 ]

@@ -81,7 +81,7 @@ pub const EMBEDDED_AGENT_SERVICE: &str =
 
 /// Revision stamped into `/var/lib/tinsley/agent-rev` so already-provisioned VMs
 /// can seamlessly hot-sync updated embedded agent files on boot without re-provisioning.
-pub const EMBEDDED_AGENT_REV: &str = "0.3.0-r12";
+pub const EMBEDDED_AGENT_REV: &str = "0.3.0-r13";
 
 /// Crafted offline-safe `~/.zshrc` written to `/etc/skel/.zshrc`, `/root/.zshrc`, and user home.
 pub const DEFAULT_ZSHRC_CONTENT: &str = r#"# >>> tinsley-vm-zshrc v1
