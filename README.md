@@ -129,8 +129,8 @@ pnpm --dir app/ui test
 pnpm --dir app/ui build
 
 node app/ui/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis
-cargo xtask package-portable --version 0.3.0
-cargo xtask package-msix --version 0.3.0.0 --self-sign-dev
+cargo xtask package-portable --version 0.3.1
+cargo xtask package-msix --version 0.3.1.0 --self-sign-dev
 cargo xtask package-qemu-runtime
 ```
 
@@ -140,8 +140,8 @@ cargo xtask package-qemu-runtime
 
 - **完整性与来源校验**：官方 Release 默认构建未签名 Windows 安装包（未启用 Authenticode 证书），请使用随附的 `SHA256SUMS.txt` 或免费 GitHub Sigstore 构建来源证明校验产物完整性：
   ```powershell
-  Get-FileHash .\Tinsley-VM_0.3.0_x64-setup.exe -Algorithm SHA256
-  gh attestation verify .\Tinsley-VM_0.3.0_x64-setup.exe --repo Asanagl/Tinsley-VM
+  Get-FileHash .\Tinsley-VM_0.3.1_x64-setup.exe -Algorithm SHA256
+  gh attestation verify .\Tinsley-VM_0.3.1_x64-setup.exe --repo Asanagl/Tinsley-VM
   ```
 - **内置更新校验**：应用内 GitHub Releases 自动更新器强制执行 HTTPS + GitHub 主机白名单（含重定向跳数校验）与 Fail-closed SHA-256 校验；如需可选 Authenticode / Tauri Ed25519 签名流水线配置，见 [docs/CODE_SIGNING.md](docs/CODE_SIGNING.md)。
 - **隐私与卸载**：零遥测、零后台统计、零广告或隐蔽联网行为；所有网络请求仅在用户主动操作或开启设置时触发（下载 Linux 官方云镜像、虚拟机内 APT/DNF 包管理、以及向 GitHub Releases 检查更新）。提供标准每用户 NSIS 卸载程序，已注册至 Windows「设置 → 应用 → 已安装的应用」。

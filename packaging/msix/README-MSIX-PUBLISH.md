@@ -57,11 +57,11 @@ cargo xtask package-msix `
 ```
 
 This outputs an unsigned, Store-ready package at:
-`target\bundle\msix\Tinsley-VM_0.3.0_x64.msix`
+`target\bundle\msix\Tinsley-VM_0.3.1_x64.msix`
 
 ### Step 3: Submit in Partner Center
 
-1. In Partner Center, open a new submission and upload `target\bundle\msix\Tinsley-VM_0.3.0_x64.msix` under **Packages**.
+1. In Partner Center, open a new submission and upload `target\bundle\msix\Tinsley-VM_0.3.1_x64.msix` under **Packages**.
 2. Because `AppxManifest.xml` declares `<rescap:Capability Name="runFullTrust" />` and `<rescap:Capability Name="unvirtualizedResources" />`, fill in the short **Restricted capability justification** box in Submission Options:
    > *"Tinsley-VM is a local Linux computer networking lab manager for Windows desktop education. It requires `runFullTrust` to invoke its bundled open-source QEMU hypervisor (`qemu-system-x86_64.exe`) using Windows Hypervisor Platform (WHPX) and Win32 Job Objects, and `unvirtualizedResources` so large `.qcow2` virtual disk files in `%USERPROFILE%\.tinsley-vm` write directly to NTFS without MSIX VFS copy-on-write overhead."*
 3. Complete Store listings/screenshots and click **Submit to the Store**.
@@ -104,6 +104,6 @@ For local testing on a Windows 10/11 development PC:
    ```
 3. Install the MSIX package:
    ```powershell
-   Add-AppxPackage -Path "target\bundle\msix\Tinsley-VM_0.3.0_x64.msix"
+   Add-AppxPackage -Path "target\bundle\msix\Tinsley-VM_0.3.1_x64.msix"
    ```
 4. Launch **Tinsley-VM** from the Start Menu or run `tinsley doctor` directly in Windows Terminal!

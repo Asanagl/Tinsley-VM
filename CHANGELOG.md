@@ -5,6 +5,15 @@ All notable changes to **Tinsley-VM** (formerly NtscVM-Cage) will be documented 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-28
+
+Multi-distro provisioning reliability and Python 3.9 guest agent compatibility patch release, verified 7/7 green across live E2E provisioning (`debian13`, `ubuntu2404`, `centos_stream9`, `fedora42`, `kali`, and Windows TCG smoke, Run `#52275070291`).
+
+### Fixed
+- **Ubuntu 24.04 `qemu_fw_cfg`, Fedora 42 EOL Mirrors & CentOS Stream 9 Downloads (#17, #18)**: Installed `linux-modules-extra-$(uname -r)` / `linux-image-generic` (APT) and `kernel-modules-$(uname -r)` (DNF) with `depmod -a && modprobe qemu_fw_cfg`, added `Wants=systemd-modules-load.service`, and expanded SELinux `restorecon -RF`; migrated Fedora 42 URLs to `archives.fedoraproject.org` + `mirrors.aliyun.com` with `checksumMirrors` and metalink fallback; added `Tinsley-VM/<ver>` `User-Agent` with `checksumMirrors` failover/retry in `downloader.rs`; enabled Linux KVM `-cpu host` (retaining WHPX/TCG `-cpu max`) and captured NoCloud QEMU `stderr`.
+- **CentOS Stream 9 BLS Boot & Debian 13 / Kali SeaBIOS 1.17 Fix (#19, #20)**: Gated GRUB fastboot drop-in strictly behind `command -v update-grub` so DNF/BLS distros keep intact boot entries; added `select_qemu_vga_model()` (`-vga std -display none` on Linux to avoid SeaBIOS 1.17 + `grub-cloud-amd64` triple fault while keeping `-vga none` on Windows); added read-only `-snapshot` early-boot E2E probes on failure.
+- **CentOS Stream 9 Python 3.9 Guest Agent Compatibility (#21, #22)**: Replaced PEP 604 `float | None` in `apt_mirror.py` with `Optional[float]`, switched `asyncio.Lock` instances in `packages.py` (`WeakKeyDictionary`), `capture.py`, `desktop.py`, and `app.py` to lazy loop-safe initialization, lowered `requires-python = ">=3.9"`, bumped `EMBEDDED_AGENT_REV` to `"0.3.1-r1"` for seamless hot-sync on existing `v0.3.0` VMs, and added AST regression tests (`test_py39_compat.py`).
+
 ## [0.3.0] - 2026-12-26
 
 Official GA release after multi-round independent code/security audits and full CI verification.

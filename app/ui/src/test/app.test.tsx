@@ -42,7 +42,7 @@ const tsxSources = import.meta.glob<string>(
   { query: '?raw', import: 'default', eager: true }
 );
 
-describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
+describe('Tinsley-VM v0.3.1 UI, Hooks & IPC Suite', () => {
   beforeEach(() => {
     window.localStorage.clear();
     applyTheme('light');
@@ -351,12 +351,12 @@ describe('Tinsley-VM v0.3.0 UI, Hooks & IPC Suite', () => {
     });
   });
 
-  it('renders SettingsPage with v0.3.0 version, SSH host key import toggle, and Factory Reset dialog', async () => {
+  it('renders SettingsPage with v0.3.1 version, SSH host key import toggle, and Factory Reset dialog', async () => {
     const sshSpy = vi.spyOn(ipc, 'updateSshSettings');
     render(<App initialPage="settings" />);
 
     await waitFor(() => {
-      expect(screen.getAllByText(/v0\.3\.0/).length).toBeGreaterThan(0);
+      expect(screen.getAllByText(/v0\.3\.1/).length).toBeGreaterThan(0);
     });
 
     await waitFor(() => {

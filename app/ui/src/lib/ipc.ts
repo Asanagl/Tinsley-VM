@@ -1810,7 +1810,7 @@ export const ipc = {
     }
     const base: UpdateCheckResult = {
       status: 'up_to_date',
-      current_version: '0.3.0',
+      current_version: '0.3.1',
       latest_version: null,
       notes: null,
       pub_date: null,
