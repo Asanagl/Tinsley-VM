@@ -128,6 +128,19 @@ jobs:
           ./target/release/tinsley diagnose --json || true
           ./target/release/tinsley logs --lines 120 || true
           ./target/release/tinsley diag -o "diag-${{ matrix.distro }}.zip" || true
+          FAIL_LOG="${TINSLEY_DATA_DIR}/logs/last-provision-failure.log"
+          if [ -f "$FAIL_LOG" ] && [ "$(wc -l < "$FAIL_LOG")" -lt 15 ]; then
+            IMG=$(ls -1 "${TINSLEY_DATA_DIR}"/images/*.qcow2 2>/dev/null | head -n 1 || true)
+            if [ -n "$IMG" ]; then
+              echo "=== Early-boot diagnostic probe (KVM q35 -vga std) ==="
+              timeout 8 qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 2 -m 2048 -vga std -display none -no-reboot -snapshot -d cpu_reset,guest_errors -D /tmp/qemu-diag-kvm.log -serial stdio -drive "if=virtio,file=${IMG},format=qcow2" || true
+              tail -n 60 /tmp/qemu-diag-kvm.log 2>/dev/null || true
+              echo "=== Early-boot diagnostic probe (KVM pc -vga std) ==="
+              timeout 8 qemu-system-x86_64 -machine pc -accel kvm -cpu host -smp 2 -m 2048 -vga std -display none -no-reboot -snapshot -serial stdio -drive "if=virtio,file=${IMG},format=qcow2" || true
+              echo "=== Early-boot diagnostic probe (TCG q35 -vga std) ==="
+              timeout 12 qemu-system-x86_64 -machine q35 -accel tcg -cpu max -smp 2 -m 2048 -vga std -display none -no-reboot -snapshot -serial stdio -drive "if=virtio,file=${IMG},format=qcow2" || true
+            fi
+          fi
 
       - name: Upload failure diagnostics
         if: failure()

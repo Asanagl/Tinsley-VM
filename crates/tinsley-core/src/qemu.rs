@@ -99,6 +99,17 @@ fn select_qemu_cpu_model(accel: AccelMode) -> &'static str {
     }
 }
 
+fn select_qemu_vga_model() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "std"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "none"
+    }
+}
+
 /// Build the deterministic QEMU CLI argument vector strictly matching `plan.md` §7.1.
 pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
     let mut args = vec![
@@ -144,7 +155,7 @@ pub fn build_qemu_args(spec: &QemuLaunchSpec) -> Vec<String> {
         "-m".to_string(),
         spec.memory_mb.to_string(),
         "-vga".to_string(),
-        "none".to_string(),
+        select_qemu_vga_model().to_string(),
         "-display".to_string(),
         "none".to_string(),
         "-boot".to_string(),
@@ -333,7 +344,7 @@ pub fn build_nocloud_qemu_args(cfg: &NoCloudBootConfig<'_>) -> Vec<String> {
         "-m".to_string(),
         cfg.memory_mb.to_string(),
         "-vga".to_string(),
-        "none".to_string(),
+        select_qemu_vga_model().to_string(),
         "-display".to_string(),
         "none".to_string(),
         "-boot".to_string(),
