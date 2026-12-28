@@ -2,7 +2,7 @@
 
 [package]
 name = "tinsley-vm"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Tinsley-VM Tauri v2 Desktop Shell"
 
