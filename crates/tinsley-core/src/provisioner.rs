@@ -1190,17 +1190,15 @@ ConditionPathExists=!/sys/firmware/qemu_fw_cfg/by_name/opt/tinsley/runtime/raw
 EOF
 done
 {fastboot_trim_block}
-if [ -d /etc/default/grub.d ] || [ -f /etc/default/grub ]; then
-  mkdir -p /etc/default/grub.d
-  cat <<'EOF' > /etc/default/grub.d/99-tinsley-fastboot.cfg
+if command -v update-grub >/dev/null 2>&1; then
+  if [ -d /etc/default/grub.d ] || [ -f /etc/default/grub ]; then
+    mkdir -p /etc/default/grub.d
+    cat <<'EOF' > /etc/default/grub.d/99-tinsley-fastboot.cfg
 GRUB_TIMEOUT=0
 GRUB_RECORDFAIL_TIMEOUT=0
 GRUB_TIMEOUT_STYLE=hidden
 EOF
-  if command -v update-grub >/dev/null 2>&1; then
     update-grub >/dev/null 2>&1 || true
-  elif command -v grub2-mkconfig >/dev/null 2>&1 && [ -f /boot/grub2/grub.cfg ]; then
-    grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1 || true
   fi
 fi
 systemctl daemon-reload || true
@@ -1426,6 +1424,8 @@ mod tests {
                 assert!(!script.contains("mirrors.tuna.tsinghua.edu.cn/fedora"));
                 assert!(!script.contains("mirrors.ustc.edu.cn/fedora"));
             }
+            assert!(!script.contains("grub2-mkconfig"));
+            assert!(script.contains("update-grub"));
             assert!(!script.contains("cloud-init clean"));
             assert!(script.contains("systemctl mask \"$unit\""));
             assert!(script.contains("/etc/fstab.tinsley.bak"));
